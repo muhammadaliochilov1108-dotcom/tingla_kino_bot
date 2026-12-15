@@ -11,15 +11,16 @@ from dataclasses import dataclass
 from pathlib import Path
 
 import httpx
+from shazamio_core import Recognizer
 
 from app.config import settings
 from app.services.ffmpeg import get_ffmpeg
-from app.services.shazam_fingerprint import build_shazam_signature, read_wav_mono_16k
 
 logger = logging.getLogger(__name__)
 
 _RECOGNIZED_CACHE: dict[str, tuple[float, "RecognizedTrack"]] = {}
 CACHE_TTL_SECONDS = 3600  # 1 soat
+MIN_SNIPPET_BYTES = 100_000  # ~3 soniyalik 16 kHz mono WAV
 
 
 @dataclass
@@ -66,6 +67,8 @@ def _extract_wav_16k_sync(media_path: Path, out_wav: Path, start: int = 0) -> No
         "-i",
         str(media_path),
         "-vn",
+        "-map",
+        "0:a:0",
         "-t",
         "12",
         "-ar",
@@ -76,14 +79,13 @@ def _extract_wav_16k_sync(media_path: Path, out_wav: Path, start: int = 0) -> No
         "wav",
         str(out_wav),
     ]
-    proc = subprocess.run(cmd, capture_output=True, text=True, timeout=30)
+    proc = subprocess.run(cmd, capture_output=True, timeout=60)
     if proc.returncode != 0 or not out_wav.is_file() or out_wav.stat().st_size == 0:
         raise RuntimeError("Videodan audio ajratib bo'lmadi (ffmpeg xatosi).")
 
 
 async def _recognize_with_shazam_free(wav_path: Path) -> RecognizedTrack | None:
-    samples = await asyncio.to_thread(read_wav_mono_16k, str(wav_path))
-    uri, sample_ms = await asyncio.to_thread(build_shazam_signature, samples)
+    signature = (await Recognizer().recognize_path(str(wav_path))).signature
 
     url = (
         f"https://amp.shazam.com/discovery/v5/en/US/android/-/tag/"
@@ -93,7 +95,11 @@ async def _recognize_with_shazam_free(wav_path: Path) -> RecognizedTrack | None:
     )
     body = {
         "geolocation": {"altitude": 300, "latitude": 41.3, "longitude": 69.2},
-        "signature": {"samplems": sample_ms, "timestamp": int(time.time() * 1000), "uri": uri},
+        "signature": {
+            "samplems": signature.samples,
+            "timestamp": int(time.time() * 1000),
+            "uri": signature.uri,
+        },
         "timestamp": int(time.time() * 1000),
         "timezone": "Asia/Tashkent",
     }
@@ -180,21 +186,32 @@ async def _recognize_with_acrcloud(wav_path: Path) -> RecognizedTrack | None:
     )
 
 
+async def _recognize_snippet(wav_path: Path) -> RecognizedTrack | None:
+    """ACRCloud sozlangan bo'lsa avval u, topilmasa yoki xato bersa bepul Shazam."""
+    if settings.ACRCLOUD_HOST and settings.ACRCLOUD_ACCESS_KEY and settings.ACRCLOUD_ACCESS_SECRET:
+        try:
+            track = await _recognize_with_acrcloud(wav_path)
+            if track:
+                return track
+        except (httpx.HTTPError, RuntimeError, ValueError) as exc:
+            logger.warning("ACRCloud xatosi, Shazam'ga o'tilmoqda: %s", exc)
+    return await _recognize_with_shazam_free(wav_path)
+
+
 async def recognize_song_from_media(media_path: Path) -> RecognizedTrack | None:
-    """Qo'shiqni aniqlaydi: boshidan topilmasa, 15 va 30-soniyadan ham urinadi."""
-    use_acr = settings.ACRCLOUD_HOST and settings.ACRCLOUD_ACCESS_KEY and settings.ACRCLOUD_ACCESS_SECRET
-    recognize = _recognize_with_acrcloud if use_acr else _recognize_with_shazam_free
+    """Qo'shiqni aniqlaydi: boshidan topilmasa, 15, 30 va 60-soniyadan ham urinadi."""
     with tempfile.TemporaryDirectory(prefix="tingla_shz_") as tmp_dir:
-        for start in (0, 15, 30):
+        for start in (0, 15, 30, 60):
             wav_path = Path(tmp_dir) / f"snippet_{start}.wav"
             try:
                 await asyncio.to_thread(_extract_wav_16k_sync, media_path, wav_path, start)
                 # Juda qisqa bo'lak (yozuv tugagan) bo'lsa to'xtaymiz
-                if start and wav_path.stat().st_size < 100_000:
+                if start and wav_path.stat().st_size < MIN_SNIPPET_BYTES:
                     break
-                track = await recognize(wav_path)
+                track = await _recognize_snippet(wav_path)
             except Exception:
                 if start:
+                    logger.warning("%s-soniyadagi bo'lak aniqlanmadi", start, exc_info=True)
                     break
                 raise
             if track:

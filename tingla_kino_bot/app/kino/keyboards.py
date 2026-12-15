@@ -1,5 +1,6 @@
 from aiogram.types import InlineKeyboardButton, InlineKeyboardMarkup
 
+from app.kino.cards import item_date, item_title
 from app.kino.texts import T
 
 
@@ -11,13 +12,27 @@ def lang_keyboard():
     ]])
 
 
+def trending_button(lang):
+    return InlineKeyboardButton(text=T[lang]["trending"], callback_data="kino_trend")
+
+
+def ask_keyboard(lang):
+    return InlineKeyboardMarkup(inline_keyboard=[[trending_button(lang)]])
+
+
+def result_rows(results):
+    rows = []
+    for r in results:
+        kind = "tv" if r.get("media_type") == "tv" else "movie"
+        year = item_date(r)[:4]
+        label = f"{'📺' if kind == 'tv' else '🎬'} {item_title(r)[:45]}" + (f" ({year})" if year else "")
+        rows.append([InlineKeyboardButton(text=label, callback_data=f"kino_m:{kind}:{r['id']}")])
+    return rows
+
+
 def card_keyboard(buttons, others, lang):
-    """Linklar, boshqa natijalar va tilni o'zgartirish tugmalari."""
-    rows = list(buttons)
-    for r in others:
-        year = (r.get("release_date") or "")[:4]
-        label = r.get("title") or "?"
-        label = f"🔹 {label} ({year})" if year else f"🔹 {label}"
-        rows.append([InlineKeyboardButton(text=label[:60], callback_data=f"kino_m:{r['id']}")])
+    """Linklar, boshqa natijalar, trend va tilni o'zgartirish tugmalari."""
+    rows = list(buttons) + result_rows(others)
+    rows.append([trending_button(lang)])
     rows.append([InlineKeyboardButton(text=T[lang]["change_lang"], callback_data="kino_change")])
     return InlineKeyboardMarkup(inline_keyboard=rows)

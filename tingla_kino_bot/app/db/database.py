@@ -5,6 +5,14 @@ from sqlalchemy.orm import DeclarativeBase
 
 from app.config import settings
 
+_APOSTROPHES = str.maketrans(dict.fromkeys("ʻʼ‘’`´", "'"))
+
+
+def norm_text(value: str | None) -> str:
+    """Qidiruv uchun: kirillchada ham katta-kichik harfni, o'/g' dagi turli tutuq belgilarini tenglashtiradi."""
+    return (value or "").translate(_APOSTROPHES).lower()
+
+
 is_sqlite = settings.DATABASE_URL.startswith("sqlite")
 connect_args = {"check_same_thread": False} if is_sqlite else {}
 
@@ -18,6 +26,7 @@ engine = create_async_engine(
 if is_sqlite:
     @event.listens_for(engine.sync_engine, "connect")
     def _set_sqlite_pragma(dbapi_connection, _connection_record):
+        dbapi_connection.create_function("norm_text", 1, norm_text)
         cursor = dbapi_connection.cursor()
         cursor.execute("PRAGMA foreign_keys=ON")
         cursor.close()

@@ -8,11 +8,20 @@ API = "https://api.themoviedb.org/3"
 session: aiohttp.ClientSession  # polling.py ichida ochiladi
 
 
+class TmdbError(RuntimeError):
+    """API kaliti URL ichida bo'lgani uchun asl xato matni logga chiqarilmaydi."""
+
+
 async def tmdb(path, **params):
     params["api_key"] = settings.TMDB_API_KEY
-    async with session.get(f"{API}{path}", params=params) as r:
-        r.raise_for_status()
-        return await r.json()
+    try:
+        async with session.get(f"{API}{path}", params=params) as r:
+            if r.status == 200:
+                return await r.json()
+            reason = f"HTTP {r.status}"
+    except (aiohttp.ClientError, asyncio.TimeoutError) as exc:
+        reason = type(exc).__name__
+    raise TmdbError(f"TMDB {path}: {reason}")
 
 
 async def youtube_ok(url):

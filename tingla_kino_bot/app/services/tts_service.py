@@ -12,13 +12,16 @@ SUPPORTED_VOICES = {
 }
 
 
+MAX_TTS_CHARS = 1500
+
+
 async def synthesize_speech(text: str, voice: str = "uz-UZ-MadinaNeural") -> Path:
     """Matnni edge-tts orqali MP3 ovozli faylga aylantiradi."""
     cleaned = text.strip()
     if not cleaned:
         raise ValueError("Matn bo'sh bo'lmasligi kerak.")
-    if len(cleaned) > 1500:
-        raise ValueError("Matn uzunligi 1500 ta belgidan oshmasligi kerak.")
+    if len(cleaned) > MAX_TTS_CHARS:
+        raise ValueError(f"Matn uzunligi {MAX_TTS_CHARS} ta belgidan oshmasligi kerak.")
     if voice not in SUPPORTED_VOICES:
         voice = "uz-UZ-MadinaNeural"
 
@@ -27,5 +30,9 @@ async def synthesize_speech(text: str, voice: str = "uz-UZ-MadinaNeural") -> Pat
     out_path = out_dir / f"{uuid.uuid4().hex}.mp3"
 
     communicate = edge_tts.Communicate(cleaned, voice)
-    await communicate.save(str(out_path))
+    try:
+        await communicate.save(str(out_path))
+    except Exception:
+        out_path.unlink(missing_ok=True)
+        raise
     return out_path

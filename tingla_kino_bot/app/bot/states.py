@@ -26,6 +26,10 @@ class AddTrackStates(StatesGroup):
     cover = State()
 
 
+class AddGenreStates(StatesGroup):
+    name = State()
+
+
 class BroadcastStates(StatesGroup):
     message = State()
     confirm = State()

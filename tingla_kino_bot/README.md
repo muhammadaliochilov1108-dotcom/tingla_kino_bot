@@ -5,6 +5,8 @@ O'zbek musiqasi, global katalogdan qidirish, **videodan qo'shiqni topish**, havo
 ## Imkoniyatlar
 - **🎶 Videodan qo'shiq topish**: Video, dumaloq video, ovozli xabar yoki audio yuborsangiz, qo'shiqni aniqlab **MP3 audio** yoki **YouTube video** yuklab beradi.
 - **📥 Havoladan yuklash**: YouTube, Instagram, TikTok, SoundCloud'dan audio yuklash (`yt-dlp`).
+- **💡 Tugmasiz ishlash**: Qo'shiq nomini yozing yoki havola tashlang — bot o'zi tushunadi.
+- **🎬 Kino va seriallar**: Reyting, janr, treyler, haftaning trendlari (TMDB).
 - **🎙 Matn → Ovoz**: Matnni o'zbek, rus va ingliz ovozlariga o'girish (`edge-tts`).
 - **🔥 Top-Chartlar / Janrlar / Sevimlilar / Pleylistlar**: Barchasi to'g'ridan-to'g'ri Telegram chatida ishlaydi.
 - **Ma'lumotlar bazasi**: **SQLite (`tingla_music.db`)** — Docker va tashqi server talab qilmaydi.
@@ -15,7 +17,7 @@ O'zbek musiqasi, global katalogdan qidirish, **videodan qo'shiqni topish**, havo
    ```bash
    python -m pip install -r requirements.txt
    ```
-   *(Videodan audio ajratish uchun kompyuteringizda `ffmpeg` o'rnatilgan bo'lishi tavsiya etiladi.)*
+   *(`ffmpeg` alohida kerak emas, kutubxonalar bilan birga o'rnatiladi. YouTube barqaror ishlashi uchun [Node.js](https://nodejs.org) yoki Deno o'rnatilgan bo'lishi tavsiya etiladi.)*
 
 2. `.env.example` dan `.env` yarating va `BOT_TOKEN` hamda `ADMIN_IDS` ni yozing:
    ```bash
@@ -27,6 +29,12 @@ O'zbek musiqasi, global katalogdan qidirish, **videodan qo'shiqni topish**, havo
    python run.py
    ```
    *(yoki `python -m app.polling`)*
+
+## Yuklash yoki ovoz ishlamay qolsa
+YouTube va Microsoft o'z tizimini tez-tez o'zgartiradi. Avval kutubxonalarni yangilang:
+```bash
+python -m pip install -U "yt-dlp[default]" edge-tts shazamio-core
+```
 
 ## Testlarni ishga tushirish
 ```bash

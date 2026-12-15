@@ -88,18 +88,49 @@ def genres_inline_kb(genres: list[Genre], prefix: str = "genre") -> InlineKeyboa
     )
 
 
-def tracks_inline_kb(tracks: list[Track], back_cb: str | None = None) -> InlineKeyboardMarkup:
+def nav_row(page_cb: str, page: int, has_next: bool) -> list[list[InlineKeyboardButton]]:
+    """Sahifalash tugmalari; bitta sahifa bo'lsa bo'sh ro'yxat."""
+    row = []
+    if page > 0:
+        row.append(InlineKeyboardButton(text="◀️ Oldingi", callback_data=f"{page_cb}:{page - 1}"))
+    if has_next:
+        row.append(InlineKeyboardButton(text="Keyingi ▶️", callback_data=f"{page_cb}:{page + 1}"))
+    return [row] if row else []
+
+
+def tracks_inline_kb(
+    tracks: list[Track],
+    back_cb: str | None = None,
+    page_cb: str = "",
+    page: int = 0,
+    has_next: bool = False,
+    extra_rows: list[list[InlineKeyboardButton]] | None = None,
+) -> InlineKeyboardMarkup:
     rows = [
         [
             InlineKeyboardButton(
-                text=f"▶️ {t.artist} — {t.title} ({fmt_duration(t.duration_sec)})",
+                text=f"▶️ {t.artist} — {t.title}" + (f" ({fmt_duration(t.duration_sec)})" if t.duration_sec else ""),
                 callback_data=f"trk:{t.id}",
             )
         ]
         for t in tracks
     ]
+    rows += nav_row(page_cb, page, has_next)
+    rows += extra_rows or []
     if back_cb:
         rows.append([InlineKeyboardButton(text="⬅️ Orqaga", callback_data=back_cb)])
+    return InlineKeyboardMarkup(inline_keyboard=rows)
+
+
+def search_results_kb(tokens: list[str], youtube_token: str) -> InlineKeyboardMarkup:
+    """Raqamli tugmalar global natijalarni, oxirgisi so'rovning o'zini YouTube'dan yuklaydi."""
+    rows = [
+        [
+            InlineKeyboardButton(text=f"⬇️ {i}", callback_data=f"shz_aud:{token}")
+            for i, token in enumerate(tokens, 1)
+        ]
+    ] if tokens else []
+    rows.append([InlineKeyboardButton(text="🎧 YouTube'dan MP3 topish", callback_data=f"shz_aud:{youtube_token}")])
     return InlineKeyboardMarkup(inline_keyboard=rows)
 
 
@@ -125,9 +156,37 @@ def playlists_inline_kb(playlists: list[Playlist], track_id_to_add: int | None =
             cb = f"pl_open:{pl.id}"
             text = f"📂 {pl.title}"
         rows.append([InlineKeyboardButton(text=text, callback_data=cb)])
-    if track_id_to_add is None:
-        rows.append([InlineKeyboardButton(text="✨ Yangi pleylist yaratish", callback_data="pl_new")])
+    new_cb = "pl_new" if track_id_to_add is None else f"pl_new:{track_id_to_add}"
+    rows.append([InlineKeyboardButton(text="✨ Yangi pleylist yaratish", callback_data=new_cb)])
     return InlineKeyboardMarkup(inline_keyboard=rows)
+
+
+def playlist_manage_rows(playlist_id: int, has_tracks: bool) -> list[list[InlineKeyboardButton]]:
+    row = [InlineKeyboardButton(text="🗑 Pleylistni o'chirish", callback_data=f"pl_del:{playlist_id}")]
+    if has_tracks:
+        row.insert(0, InlineKeyboardButton(text="✏️ Tahrirlash", callback_data=f"pl_edit:{playlist_id}:0"))
+    return [row]
+
+
+def playlist_edit_kb(playlist_id: int, tracks: list[Track], page: int, has_next: bool) -> InlineKeyboardMarkup:
+    rows = [
+        [InlineKeyboardButton(text=f"➖ {t.artist} — {t.title}", callback_data=f"pl_rm:{playlist_id}:{t.id}:{page}")]
+        for t in tracks
+    ]
+    rows += nav_row(f"pl_edit:{playlist_id}", page, has_next)
+    rows.append([InlineKeyboardButton(text="✅ Tayyor", callback_data=f"pl_open:{playlist_id}")])
+    return InlineKeyboardMarkup(inline_keyboard=rows)
+
+
+def playlist_delete_kb(playlist_id: int) -> InlineKeyboardMarkup:
+    return InlineKeyboardMarkup(
+        inline_keyboard=[
+            [
+                InlineKeyboardButton(text="🗑 Ha, o'chirilsin", callback_data=f"pl_delok:{playlist_id}"),
+                InlineKeyboardButton(text="⬅️ Yo'q", callback_data=f"pl_open:{playlist_id}"),
+            ]
+        ]
+    )
 
 
 def admin_panel_kb() -> InlineKeyboardMarkup:
@@ -135,17 +194,24 @@ def admin_panel_kb() -> InlineKeyboardMarkup:
         inline_keyboard=[
             [InlineKeyboardButton(text="📊 Statistika", callback_data="adm:stats")],
             [InlineKeyboardButton(text="➕ Yangi trek qo'shish", callback_data="adm:add_track")],
+            [InlineKeyboardButton(text="🎼 Yangi janr qo'shish", callback_data="adm:add_genre")],
             [InlineKeyboardButton(text="🗑 Treklarni boshqarish", callback_data="adm:list_tracks")],
             [InlineKeyboardButton(text="📢 Ommaviy xabar", callback_data="adm:broadcast")],
         ]
     )
 
 
-def admin_tracks_kb(tracks: list[Track]) -> InlineKeyboardMarkup:
-    rows = [
-        [InlineKeyboardButton(text=f"🗑 {t.artist} — {t.title}", callback_data=f"adm_del_trk:{t.id}")]
+def admin_tracks_kb(
+    tracks: list[Track], page: int = 0, has_next: bool = False, restore_id: int | None = None
+) -> InlineKeyboardMarkup:
+    rows = []
+    if restore_id is not None:
+        rows.append([InlineKeyboardButton(text="↩️ O'chirilganni qaytarish", callback_data=f"adm_rst_trk:{restore_id}")])
+    rows += [
+        [InlineKeyboardButton(text=f"🗑 {t.artist} — {t.title}", callback_data=f"adm_del_trk:{t.id}:{page}")]
         for t in tracks
     ]
+    rows += nav_row("adm:list_tracks", page, has_next)
     rows.append([InlineKeyboardButton(text="⬅️ Admin menyuga qaytish", callback_data="adm:menu")])
     return InlineKeyboardMarkup(inline_keyboard=rows)
 

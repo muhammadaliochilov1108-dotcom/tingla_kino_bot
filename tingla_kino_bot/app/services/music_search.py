@@ -7,7 +7,9 @@ logger = logging.getLogger(__name__)
 ITUNES_SEARCH_URL = "https://itunes.apple.com/search"
 CACHE_TTL_SECONDS = 600  # 10 daqiqa TTL kesh
 
-_search_cache: dict[str, tuple[float, list[dict]]] = {}
+MAX_CACHE_ITEMS = 500
+
+_search_cache: dict[tuple[str, int], tuple[float, list[dict]]] = {}
 
 
 async def search_external_music(query: str, limit: int = 8) -> list[dict]:
@@ -19,8 +21,9 @@ async def search_external_music(query: str, limit: int = 8) -> list[dict]:
     if len(cleaned) < 2:
         return []
 
+    key = (cleaned, limit)
     now = time.monotonic()
-    cached = _search_cache.get(cleaned)
+    cached = _search_cache.get(key)
     if cached and (now - cached[0]) < CACHE_TTL_SECONDS:
         return cached[1]
 
@@ -54,5 +57,7 @@ async def search_external_music(query: str, limit: int = 8) -> list[dict]:
             }
         )
 
-    _search_cache[cleaned] = (now, results)
+    if len(_search_cache) >= MAX_CACHE_ITEMS:
+        _search_cache.pop(next(iter(_search_cache)))
+    _search_cache[key] = (now, results)
     return results

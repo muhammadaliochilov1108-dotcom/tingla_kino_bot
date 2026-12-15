@@ -16,7 +16,8 @@ async def cmd_start(message: Message, state: FSMContext) -> None:
     user = await ensure_user(message.from_user)
     text = (
         f"🎧 <b>{esc(settings.APP_NAME)}</b> ga xush kelibsiz, <b>{esc(user.full_name)}</b>!\n\n"
-        "• <b>🎬 Kino qidirish</b> — reyting, sana, rejissyor, kino va treyler linki\n"
+        "💡 Qo'shiq nomini yozing, havola tashlang yoki video yuboring — o'zim tushunib olaman.\n\n"
+        "• <b>🎬 Kino qidirish</b> — kino va seriallar: reyting, sana, rejissyor, treyler\n"
         "• <b>🎶 Videodan topish</b> — video, dumaloq video yoki ovoz yuborsangiz, qo'shiqni aniqlab MP3 yoki YouTube videosini topadi\n"
         "• <b>🔍 Musiqa qidirish</b> — qo'shiq nomi yoki ijrochi bo'yicha toping\n"
         "• <b>📥 Havoladan yuklash</b> — YouTube, Instagram, TikTok yoki SoundCloud'dan audio oling\n"

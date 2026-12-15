@@ -4,8 +4,9 @@ aiosqlite==0.20.0
 alembic==1.14.0
 pydantic-settings==2.7.1
 httpx==0.28.1
-numpy>=2.1.0
-edge-tts==7.0.0
-yt-dlp>=2025.1.26
 aiohttp
+# Quyidagilar tashqi servislarga bog'liq: eskirsa ishlamay qoladi, vaqti-vaqti bilan yangilang
+edge-tts>=7.4.2
+yt-dlp[default]>=2026.12.12
+shazamio-core>=2.0.0,<3
 imageio-ffmpeg
