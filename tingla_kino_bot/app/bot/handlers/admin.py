@@ -1,7 +1,6 @@
 import asyncio
 import logging
 import uuid
-from datetime import datetime, timedelta, timezone
 from pathlib import Path
 
 from aiogram import Bot, F, Router
@@ -9,7 +8,7 @@ from aiogram.exceptions import TelegramAPIError, TelegramBadRequest, TelegramFor
 from aiogram.filters import Command
 from aiogram.fsm.context import FSMContext
 from aiogram.types import CallbackQuery, Message
-from sqlalchemy import func, select, update
+from sqlalchemy import or_, select, update
 from sqlalchemy.exc import IntegrityError
 
 from app.bot.filters import IsAdminFilter
@@ -25,8 +24,9 @@ from app.bot.keyboards import (
 from app.bot.states import AddGenreStates, AddTrackStates, BroadcastStates
 from app.bot.utils import ensure_user, esc, safe_answer_callback, safe_edit_or_answer
 from app.db.database import async_session
-from app.db.models import Favorite, Genre, Playlist, Track, User
+from app.db.models import Genre, Track, User
 from app.services.media_downloader import validate_public_url
+from app.services.vip import utcnow
 
 logger = logging.getLogger(__name__)
 router = Router(name="admin_router")
@@ -52,29 +52,6 @@ async def admin_menu(message: Message, state: FSMContext) -> None:
 async def cb_admin_menu(callback: CallbackQuery, state: FSMContext) -> None:
     await state.clear()
     await safe_edit_or_answer(callback, "🔐 <b>Admin boshqaruv paneli</b>", reply_markup=admin_panel_kb())
-    await safe_answer_callback(callback)
-
-
-@router.callback_query(F.data == "adm:stats")
-async def cb_admin_stats(callback: CallbackQuery) -> None:
-    async with async_session() as session:
-        day_ago = datetime.now(timezone.utc) - timedelta(days=1)
-        new_users = await session.scalar(select(func.count(User.id)).where(User.created_at >= day_ago)) or 0
-        users_cnt = await session.scalar(select(func.count(User.id))) or 0
-        tracks_cnt = await session.scalar(select(func.count(Track.id)).where(Track.is_active.is_(True))) or 0
-        plays_sum = await session.scalar(select(func.coalesce(func.sum(Track.plays_count), 0))) or 0
-        playlists_cnt = await session.scalar(select(func.count(Playlist.id))) or 0
-        favs_cnt = await session.scalar(select(func.count(Favorite.id))) or 0
-
-    text = (
-        "📊 <b>Tingla Music statistikasi</b>\n\n"
-        f"👥 Foydalanuvchilar: <b>{users_cnt}</b> (24 soatda +{new_users})\n"
-        f"🎵 Faol treklar: <b>{tracks_cnt}</b>\n"
-        f"▶️ Jami tinglashlar: <b>{plays_sum}</b>\n"
-        f"📂 Pleylistlar: <b>{playlists_cnt}</b>\n"
-        f"❤️ Sevimlilar: <b>{favs_cnt}</b>"
-    )
-    await safe_edit_or_answer(callback, text, reply_markup=admin_panel_kb())
     await safe_answer_callback(callback)
 
 
@@ -354,7 +331,7 @@ async def process_broadcast_message(message: Message, state: FSMContext, bot: Bo
 
     await state.set_data(data)
     await state.set_state(BroadcastStates.confirm)
-    await message.answer("Yuborishni tasdiqlaysizmi?", reply_markup=confirm_broadcast_kb())
+    await message.answer("Kimlarga yuboramiz?", reply_markup=confirm_broadcast_kb())
 
 
 @router.message(BroadcastStates.confirm)
@@ -362,9 +339,14 @@ async def broadcast_waiting_confirm(message: Message) -> None:
     await message.answer("Avval oldingi xabarni tasdiqlang yoki bekor qiling:", reply_markup=confirm_broadcast_kb())
 
 
-async def _run_broadcast(bot: Bot, data: dict, admin_chat_id: int) -> None:
+async def _run_broadcast(bot: Bot, data: dict, admin_chat_id: int, target: str) -> None:
+    query = select(User.telegram_id).where(User.is_banned.is_(False))
+    if target == "vip":
+        query = query.where(User.vip_until > utcnow())
+    elif target == "free":
+        query = query.where(or_(User.vip_until.is_(None), User.vip_until <= utcnow()))
     async with async_session() as session:
-        user_ids = (await session.scalars(select(User.telegram_id))).all()
+        user_ids = (await session.scalars(query)).all()
 
     sent = blocked = failed = 0
     for uid in user_ids:
@@ -395,13 +377,13 @@ async def _run_broadcast(bot: Bot, data: dict, admin_chat_id: int) -> None:
         logger.warning("Ommaviy xabar hisoboti yuborilmadi: %s", exc)
 
 
-@router.callback_query(BroadcastStates.confirm, F.data == "adm_bc:send")
+@router.callback_query(BroadcastStates.confirm, F.data.in_({"adm_bc:send", "adm_bc:vip", "adm_bc:free"}))
 async def cb_broadcast_send(callback: CallbackQuery, state: FSMContext, bot: Bot) -> None:
     data = await state.get_data()
     await state.clear()
     user = await ensure_user(callback.from_user)
 
-    task = asyncio.create_task(_run_broadcast(bot, data, callback.from_user.id))
+    task = asyncio.create_task(_run_broadcast(bot, data, callback.from_user.id, callback.data.split(":")[1]))
     _background_tasks.add(task)
     task.add_done_callback(_background_tasks.discard)
 

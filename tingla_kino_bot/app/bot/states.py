@@ -30,6 +30,16 @@ class AddGenreStates(StatesGroup):
     name = State()
 
 
+class AdminStates(StatesGroup):
+    find_user = State()
+    message_user = State()
+    setting = State()
+
+
+class SupportStates(StatesGroup):
+    message = State()
+
+
 class BroadcastStates(StatesGroup):
     message = State()
     confirm = State()

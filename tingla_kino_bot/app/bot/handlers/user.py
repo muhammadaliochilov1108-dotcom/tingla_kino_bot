@@ -1,5 +1,6 @@
 import logging
 import tempfile
+import uuid
 from pathlib import Path
 
 from aiogram import Bot, F, Router
@@ -13,12 +14,14 @@ from sqlalchemy.exc import IntegrityError
 from app.bot.keyboards import (
     cancel_kb,
     genres_inline_kb,
+    link_format_kb,
     main_menu_kb,
     recognized_track_kb,
     search_results_kb,
     track_actions_kb,
     tracks_inline_kb,
     tts_voices_kb,
+    vip_offer_kb,
 )
 from app.bot.states import DownloadStates, SearchStates, TtsStates
 from app.bot.utils import (
@@ -36,8 +39,9 @@ from app.bot.utils import (
 )
 from app.config import settings
 from app.db.database import async_session, norm_text
-from app.db.models import Favorite, Genre, Track
-from app.services.media_downloader import DownloadError, download_audio_from_url, search_and_download_youtube
+from app.db.models import Favorite, Genre, Track, User
+from app.services import vip
+from app.services.media_downloader import DownloadError, download_from_url, search_and_download_youtube
 from app.services.music_search import search_external_music
 from app.services.shazam_service import (
     RecognizedTrack,
@@ -45,7 +49,7 @@ from app.services.shazam_service import (
     recognize_song_from_media,
     store_recognized_track,
 )
-from app.services.tts_service import MAX_TTS_CHARS, SUPPORTED_VOICES, synthesize_speech
+from app.services.tts_service import SUPPORTED_VOICES, synthesize_speech
 
 logger = logging.getLogger(__name__)
 router = Router(name="user_router")
@@ -58,6 +62,27 @@ MAX_CACHED_FILES = 2000
 
 # Telegram'ga bir marta yuklangan fayllar: qayta so'ralganda file_id orqali darhol yuboriladi
 _file_ids: dict[str, str] = {}
+# VIP uchun MP3/video tanlash tugmalari ortidagi havolalar
+_links: dict[str, str] = {}
+
+
+def _job(user: User):
+    return user_job(user.telegram_id, vip.VIP_PARALLEL_JOBS if vip.is_vip(user) else 1)
+
+
+async def _limit_reached(message: Message, user: User) -> bool:
+    if await vip.downloads_left(user) != 0:
+        return False
+    await message.answer(
+        "🌙 Bugungi bepul yuklashlaringiz tugadi. Ertaga yana yuklashingiz mumkin, "
+        "yoki 💎 VIP bilan hoziroq cheksiz davom eting.",
+        reply_markup=vip_offer_kb(),
+    )
+    return True
+
+
+def _tts_limit(user: User) -> int:
+    return vip.VIP_TTS_CHARS if vip.is_vip(user) else vip.FREE_TTS_CHARS
 
 
 def _remember_file(key: str, file_id: str) -> None:
@@ -153,7 +178,7 @@ async def prompt_shazam(message: Message, state: FSMContext) -> None:
 )
 async def recognize_media_message(message: Message, state: FSMContext, bot: Bot) -> None:
     await state.clear()
-    await ensure_user(message.from_user)
+    user = await ensure_user(message.from_user)
 
     media = message.video or message.video_note or message.voice or message.audio or message.document
     if media.file_size and media.file_size > MAX_TG_DOWNLOAD_BYTES:
@@ -163,7 +188,7 @@ async def recognize_media_message(message: Message, state: FSMContext, bot: Bot)
         )
         return
 
-    with user_job(message.from_user.id) as free:
+    with _job(user) as free:
         if not free:
             await message.answer(BUSY_TEXT)
             return
@@ -237,7 +262,11 @@ async def _send_from_youtube(callback: CallbackQuery, kind: str) -> None:
         if await _send_cached(message, key, kind, caption=f"{icon} <b>{esc(label)}</b>"):
             return
 
-    with user_job(callback.from_user.id) as free:
+    user = await ensure_user(callback.from_user)
+    if await _limit_reached(message, user):
+        await safe_answer_callback(callback)
+        return
+    with _job(user) as free:
         if not free:
             await safe_answer_callback(callback, BUSY_TEXT, show_alert=True)
             return
@@ -246,7 +275,7 @@ async def _send_from_youtube(callback: CallbackQuery, kind: str) -> None:
 
         downloaded = None
         try:
-            downloaded = await search_and_download_youtube(track.search_query, media_type=kind)
+            downloaded = await search_and_download_youtube(track.search_query, media_type=kind, vip=vip.is_vip(user))
             # Matn bo'yicha erkin qidiruvda ijrochi noma'lum: topilgan natija nomini ko'rsatamiz
             title = track.title if track.artist else downloaded.title
             artist = track.artist or downloaded.artist
@@ -275,6 +304,7 @@ async def _send_from_youtube(callback: CallbackQuery, kind: str) -> None:
             if downloaded is not None:
                 downloaded.cleanup()
 
+        await vip.count_download(user)
         media = sent.video or sent.audio
         if media:
             _remember_file(key, media.file_id)
@@ -507,31 +537,66 @@ async def process_download_url(message: Message, state: FSMContext) -> None:
 
 
 async def run_download(message: Message, url: str) -> None:
+    """Oddiy foydalanuvchiga darhol MP3, VIP ga MP3 yoki video tanlovi."""
     user = await ensure_user(message.from_user)
     menu = main_menu_kb(user.is_admin)
-    with user_job(user.telegram_id) as free:
+    if not vip.is_vip(user):
+        await _send_from_link(message, user, url, "audio")
+        return
+    if len(_links) >= MAX_CACHED_FILES:
+        _links.pop(next(iter(_links)))
+    token = uuid.uuid4().hex[:12]
+    _links[token] = url
+    await message.answer("🔗 Havola qabul qilindi.", reply_markup=menu)
+    await message.answer("Qaysi formatda yuklaymiz?", reply_markup=link_format_kb(token))
+
+
+@router.callback_query(F.data.startswith("lnk_"))
+async def cb_link_format(callback: CallbackQuery) -> None:
+    kind, _, token = callback.data.partition(":")
+    url = _links.get(token)
+    user = await ensure_user(callback.from_user)
+    if not url or not callback.message:
+        await safe_answer_callback(callback, "Havola muddati tugagan. Qaytadan yuboring.", show_alert=True)
+        return
+    if kind == "lnk_vid" and not vip.is_vip(user):
+        await safe_answer_callback(callback, "Video yuklash faqat 💎 VIP uchun.", show_alert=True)
+        return
+    await safe_answer_callback(callback)
+    await _send_from_link(callback.message, user, url, "video" if kind == "lnk_vid" else "audio")
+
+
+async def _send_from_link(message: Message, user: User, url: str, kind: str) -> None:
+    menu = main_menu_kb(user.is_admin)
+    if await _limit_reached(message, user):
+        await message.answer("Asosiy menyu:", reply_markup=menu)
+        return
+    with _job(user) as free:
         if not free:
             await message.answer(BUSY_TEXT, reply_markup=menu)
             return
-        status_msg = await message.answer("⏳ Audio yuklab olinmoqda, biroz kuting...")
+        status_msg = await message.answer("⏳ Yuklab olinmoqda, biroz kuting...")
         downloaded = None
         try:
-            downloaded = await download_audio_from_url(url)
-            await message.bot(
-                message.answer_audio(
-                    audio=FSInputFile(
-                        downloaded.file_path,
-                        filename=f"{downloaded.artist} - {downloaded.title}{downloaded.file_path.suffix}",
-                    ),
-                    title=downloaded.title,
-                    performer=downloaded.artist,
-                    duration=downloaded.duration_sec or None,
-                    caption=f"🎵 <b>{esc(downloaded.title)}</b>\n👤 {esc(downloaded.artist)}",
-                    parse_mode="HTML",
-                    reply_markup=menu,
-                ),
-                request_timeout=UPLOAD_TIMEOUT,
+            downloaded = await download_from_url(url, kind, vip=vip.is_vip(user))
+            file = FSInputFile(
+                downloaded.file_path,
+                filename=f"{downloaded.artist} - {downloaded.title}{downloaded.file_path.suffix}",
             )
+            common = {
+                "duration": downloaded.duration_sec or None,
+                "caption": f"{'🎬' if kind == 'video' else '🎵'} <b>{esc(downloaded.title)}</b>\n👤 {esc(downloaded.artist)}",
+                "parse_mode": "HTML",
+                "reply_markup": menu,
+            }
+            if kind == "video":
+                method = message.answer_video(video=file, supports_streaming=True, **common)
+            else:
+                method = message.answer_audio(
+                    audio=file, title=downloaded.title, performer=downloaded.artist, **common
+                )
+            await message.bot(method, request_timeout=UPLOAD_TIMEOUT)
+            await vip.count_download(user)
         except Exception as exc:
             if isinstance(exc, DownloadError):
                 reason = str(exc)
@@ -570,10 +635,11 @@ async def cb_tts_voice(callback: CallbackQuery, state: FSMContext) -> None:
         voice = "uz-UZ-MadinaNeural"
     await state.set_state(TtsStates.text)
     await state.update_data(voice=voice)
+    limit = _tts_limit(await ensure_user(callback.from_user))
     if callback.message:
         await callback.message.answer(
             f"🗣 Tanlandi: <b>{esc(SUPPORTED_VOICES[voice])}</b>\n\n"
-            f"Endi ovozga aylantiriladigan matnni yuboring ({MAX_TTS_CHARS} belgigacha):",
+            f"Endi ovozga aylantiriladigan matnni yuboring ({limit} belgigacha):",
             parse_mode="HTML",
             reply_markup=cancel_kb(),
         )
@@ -583,14 +649,18 @@ async def cb_tts_voice(callback: CallbackQuery, state: FSMContext) -> None:
 @router.message(TtsStates.text, F.text)
 async def process_tts_text(message: Message, state: FSMContext) -> None:
     text = message.text.strip()
-    if len(text) > MAX_TTS_CHARS:
-        await message.answer(f"Matn {len(text)} belgi. {MAX_TTS_CHARS} belgigacha qisqartirib qayta yuboring.")
+    user = await ensure_user(message.from_user)
+    limit = _tts_limit(user)
+    if len(text) > limit:
+        await message.answer(
+            f"Matn {len(text)} belgi. {limit} belgigacha qisqartirib qayta yuboring.",
+            reply_markup=None if vip.is_vip(user) else vip_offer_kb(),
+        )
         return
     voice = (await state.get_data()).get("voice", "uz-UZ-MadinaNeural")
-    user = await ensure_user(message.from_user)
     menu = main_menu_kb(user.is_admin)
 
-    with user_job(user.telegram_id) as free:
+    with _job(user) as free:
         if not free:
             await message.answer(BUSY_TEXT)
             return
@@ -713,8 +783,9 @@ async def show_help(message: Message, state: FSMContext) -> None:
         "• <b>🔍 Musiqa qidirish</b> — bot katalogi, global baza va YouTube'dan qidiradi\n"
         "• <b>📥 Havoladan yuklash</b> — YouTube, Instagram, TikTok, SoundCloud'dan MP3\n"
         "• <b>🎙 Matn → Ovoz</b> — o'zbek, rus va ingliz ovozlari\n"
-        "• <b>📂 Pleylistlarim</b> — pleylist yaratish, tahrirlash va o'chirish\n\n"
+        "• <b>📂 Pleylistlarim</b> — pleylist yaratish, tahrirlash va o'chirish\n"
+        "• <b>💎 VIP obuna</b> — cheksiz yuklash, havoladan video va alohida navbat\n\n"
         "<b>Cheklovlar:</b> yuboriladigan fayl 20 MB gacha, yuklab beriladigani 45 MB gacha.\n"
-        "<b>Buyruqlar:</b> /start, /help, /lang (kino tili), /cancel",
+        "<b>Buyruqlar:</b> /start, /help, /vip, /lang (kino tili), /paysupport (to'lov bo'yicha yordam), /cancel",
         parse_mode="HTML",
     )

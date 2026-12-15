@@ -1,6 +1,7 @@
 import html
 import logging
 import re
+from collections import Counter
 from collections.abc import Iterator
 from contextlib import contextmanager
 
@@ -20,7 +21,7 @@ BUSY_TEXT = "⏳ Avvalgi so'rovingiz hali bajarilmoqda. Iltimos, tugashini kutin
 
 _URL_RE = re.compile(r"https?://\S+", re.IGNORECASE)
 _BARE_URL_RE = re.compile(r"(?:[\w-]+\.)+[a-z]{2,}/\S+", re.IGNORECASE)
-_active_users: set[int] = set()
+_active_users: Counter[int] = Counter()
 
 
 def esc(value: str | None) -> str:
@@ -41,16 +42,18 @@ def extract_url(text: str | None) -> str | None:
 
 
 @contextmanager
-def user_job(user_id: int) -> Iterator[bool]:
-    """Bitta foydalanuvchiga bir vaqtda bitta og'ir vazifa: band bo'lsa False beradi."""
-    if user_id in _active_users:
+def user_job(user_id: int, limit: int = 1) -> Iterator[bool]:
+    """Foydalanuvchining bir vaqtdagi og'ir vazifalarini cheklaydi: joy bo'lmasa False beradi."""
+    if _active_users[user_id] >= limit:
         yield False
         return
-    _active_users.add(user_id)
+    _active_users[user_id] += 1
     try:
         yield True
     finally:
-        _active_users.discard(user_id)
+        _active_users[user_id] -= 1
+        if _active_users[user_id] <= 0:
+            del _active_users[user_id]
 
 
 async def ensure_user(tg_user) -> User:

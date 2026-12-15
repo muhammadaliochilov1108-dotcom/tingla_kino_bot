@@ -1,5 +1,5 @@
 from collections.abc import AsyncGenerator
-from sqlalchemy import event
+from sqlalchemy import event, inspect, text
 from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker, create_async_engine
 from sqlalchemy.orm import DeclarativeBase
 
@@ -42,6 +42,22 @@ class Base(DeclarativeBase):
     pass
 
 
+# create_all mavjud jadvalga ustun qo'shmaydi, eski bazalar uchun o'zimiz qo'shamiz
+USER_COLUMNS = {
+    "vip_until": "DATETIME",
+    "vip_reminded": "BOOLEAN NOT NULL DEFAULT 0",
+    "is_banned": "BOOLEAN NOT NULL DEFAULT 0",
+    "last_seen_at": "DATETIME",
+}
+
+
+def _add_missing_columns(conn) -> None:
+    existing = {column["name"] for column in inspect(conn).get_columns("users")}
+    for name, ddl in USER_COLUMNS.items():
+        if name not in existing:
+            conn.execute(text(f"ALTER TABLE users ADD COLUMN {name} {ddl}"))
+
+
 async def init_db() -> None:
     from app.db import models  # noqa: F401
 
@@ -50,6 +66,8 @@ async def init_db() -> None:
 
     async with engine.begin() as conn:
         await conn.run_sync(Base.metadata.create_all)
+        if is_sqlite:
+            await conn.run_sync(_add_missing_columns)
 
 
 async def get_session() -> AsyncGenerator[AsyncSession, None]:

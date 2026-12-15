@@ -60,7 +60,7 @@ async def test_external_results_are_downloadable(client, texts, monkeypatch, tmp
     async def itunes(query, limit=8):
         return [{"title": "Song", "artist": "Band", "duration_sec": 60, "audio_url": "https://e.uz/p.m4a"}]
 
-    async def download(query, media_type="audio"):
+    async def download(query, media_type="audio", vip=False):
         assert query == "Band - Song"
         (tmp_path / "dl").mkdir()
         path = tmp_path / "dl" / "a.mp3"
@@ -79,11 +79,11 @@ async def test_external_results_are_downloadable(client, texts, monkeypatch, tmp
 async def test_plain_link_is_downloaded_and_error_explained(client, texts, monkeypatch):
     seen = []
 
-    async def download(url):
+    async def download(url, kind, vip=False):
         seen.append(url)
         raise DownloadError("Media yopiq.")
 
-    monkeypatch.setattr(user, "download_audio_from_url", download)
+    monkeypatch.setattr(user, "download_from_url", download)
     assert "❌ Media yopiq." in texts(await client.send("mana https://youtu.be/abc"))
     assert seen == ["https://youtu.be/abc"]
 
@@ -108,6 +108,7 @@ async def test_recognition_success_and_failure(client, texts, monkeypatch):
 
 
 async def test_busy_user_gets_notice(client, texts):
+    await client.send("/start")
     with user_job(1):
         assert "hali bajarilmoqda" in texts(await client.send("https://youtu.be/abc"))
 
@@ -223,7 +224,7 @@ async def test_admin_delete_and_restore(client, texts):
     assert not await scalar(active)
     await client.press("adm_rst_trk:1", uid=ADMIN_ID)
     assert await scalar(active)
-    assert "24 soatda +1" in texts(await client.press("adm:stats", uid=ADMIN_ID))
+    assert "24 soatda +1," in texts(await client.press("adm:stats", uid=ADMIN_ID))
 
 
 async def test_broadcast(client, texts):

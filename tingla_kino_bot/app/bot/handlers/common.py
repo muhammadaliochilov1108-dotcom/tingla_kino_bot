@@ -23,7 +23,8 @@ async def cmd_start(message: Message, state: FSMContext) -> None:
         "• <b>📥 Havoladan yuklash</b> — YouTube, Instagram, TikTok yoki SoundCloud'dan audio oling\n"
         "• <b>🎙 Matn → Ovoz</b> — matnni o'zbek, rus yoki ingliz tilida ovozga aylantiring\n"
         "• <b>🔥 Top-Chartlar / 🎼 Janrlar</b> — sara treklarni tinglang\n"
-        "• <b>❤️ Sevimlilarim / 📂 Pleylistlarim</b> — shaxsiy musiqiy to'plamingiz"
+        "• <b>❤️ Sevimlilarim / 📂 Pleylistlarim</b> — shaxsiy musiqiy to'plamingiz\n"
+        "• <b>💎 VIP obuna</b> — cheksiz yuklash va havoladan video"
     )
     await message.answer(text, parse_mode="HTML", reply_markup=main_menu_kb(user.is_admin))
 

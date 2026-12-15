@@ -7,6 +7,8 @@ O'zbek musiqasi, global katalogdan qidirish, **videodan qo'shiqni topish**, havo
 - **📥 Havoladan yuklash**: YouTube, Instagram, TikTok, SoundCloud'dan audio yuklash (`yt-dlp`).
 - **💡 Tugmasiz ishlash**: Qo'shiq nomini yozing yoki havola tashlang — bot o'zi tushunadi.
 - **🎬 Kino va seriallar**: Reyting, janr, treyler, haftaning trendlari (TMDB).
+- **💎 VIP obuna**: Telegram Stars orqali to'lov, cheksiz yuklash, havoladan video, alohida navbat.
+- **🔐 Admin panel**: Statistika, foydalanuvchilar, VIP berish, narx va limitlar, to'lovlar va pulni qaytarish.
 - **🎙 Matn → Ovoz**: Matnni o'zbek, rus va ingliz ovozlariga o'girish (`edge-tts`).
 - **🔥 Top-Chartlar / Janrlar / Sevimlilar / Pleylistlar**: Barchasi to'g'ridan-to'g'ri Telegram chatida ishlaydi.
 - **Ma'lumotlar bazasi**: **SQLite (`tingla_music.db`)** — Docker va tashqi server talab qilmaydi.

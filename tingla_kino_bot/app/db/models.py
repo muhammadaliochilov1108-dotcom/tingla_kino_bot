@@ -8,6 +8,7 @@ from sqlalchemy import (
     String,
     UniqueConstraint,
     func,
+    text,
 )
 from sqlalchemy.orm import Mapped, mapped_column, relationship
 
@@ -24,6 +25,12 @@ class User(Base):
     is_premium: Mapped[bool] = mapped_column(Boolean, default=False, nullable=False)
     is_admin: Mapped[bool] = mapped_column(Boolean, default=False, nullable=False)
     created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), server_default=func.now())
+
+    # Mintaqasiz UTC (app.services.vip.utcnow)
+    vip_until: Mapped[datetime | None] = mapped_column(DateTime, nullable=True)
+    vip_reminded: Mapped[bool] = mapped_column(Boolean, default=False, server_default=text("0"), nullable=False)
+    is_banned: Mapped[bool] = mapped_column(Boolean, default=False, server_default=text("0"), nullable=False)
+    last_seen_at: Mapped[datetime | None] = mapped_column(DateTime, nullable=True)
 
     favorites: Mapped[list["Favorite"]] = relationship("Favorite", back_populates="user", cascade="all, delete-orphan")
     playlists: Mapped[list["Playlist"]] = relationship("Playlist", back_populates="user", cascade="all, delete-orphan")
@@ -95,3 +102,34 @@ class PlaylistTrack(Base):
 
     playlist: Mapped["Playlist"] = relationship("Playlist", back_populates="items")
     track: Mapped["Track"] = relationship("Track", back_populates="playlist_items")
+
+
+class Payment(Base):
+    __tablename__ = "payments"
+
+    id: Mapped[int] = mapped_column(Integer, primary_key=True, autoincrement=True)
+    user_id: Mapped[int] = mapped_column(ForeignKey("users.id", ondelete="CASCADE"), index=True, nullable=False)
+    charge_id: Mapped[str] = mapped_column(String(255), unique=True, nullable=False)
+    stars: Mapped[int] = mapped_column(Integer, nullable=False)
+    days: Mapped[int] = mapped_column(Integer, nullable=False)
+    refunded: Mapped[bool] = mapped_column(Boolean, default=False, server_default=text("0"), nullable=False)
+    created_at: Mapped[datetime] = mapped_column(DateTime, server_default=func.now(), nullable=False)
+
+
+class DailyUsage(Base):
+    """Foydalanuvchining bir kundagi yuklashlari soni."""
+
+    __tablename__ = "daily_usage"
+
+    user_id: Mapped[int] = mapped_column(ForeignKey("users.id", ondelete="CASCADE"), primary_key=True)
+    day: Mapped[str] = mapped_column(String(10), primary_key=True)
+    count: Mapped[int] = mapped_column(Integer, nullable=False)
+
+
+class BotSetting(Base):
+    """Admin panelidan o'zgartiriladigan sonli sozlamalar."""
+
+    __tablename__ = "bot_settings"
+
+    key: Mapped[str] = mapped_column(String(40), primary_key=True)
+    value: Mapped[int] = mapped_column(Integer, nullable=False)

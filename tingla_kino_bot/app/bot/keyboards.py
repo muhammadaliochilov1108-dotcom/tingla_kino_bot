@@ -30,11 +30,12 @@ def main_menu_kb(is_admin: bool = False) -> ReplyKeyboardMarkup:
         ],
         [
             KeyboardButton(text="📂 Pleylistlarim"),
-            KeyboardButton(text="ℹ️ Yordam"),
+            KeyboardButton(text="💎 VIP obuna"),
         ],
+        [KeyboardButton(text="ℹ️ Yordam")],
     ]
     if is_admin:
-        rows.append([KeyboardButton(text="🔐 Admin panel")])
+        rows[-1].append(KeyboardButton(text="🔐 Admin panel"))
     return ReplyKeyboardMarkup(keyboard=rows, resize_keyboard=True)
 
 
@@ -189,15 +190,34 @@ def playlist_delete_kb(playlist_id: int) -> InlineKeyboardMarkup:
     )
 
 
-def admin_panel_kb() -> InlineKeyboardMarkup:
+def vip_offer_kb() -> InlineKeyboardMarkup:
+    return InlineKeyboardMarkup(
+        inline_keyboard=[[InlineKeyboardButton(text="💎 VIP haqida", callback_data="vip_open")]]
+    )
+
+
+def link_format_kb(token: str) -> InlineKeyboardMarkup:
     return InlineKeyboardMarkup(
         inline_keyboard=[
-            [InlineKeyboardButton(text="📊 Statistika", callback_data="adm:stats")],
-            [InlineKeyboardButton(text="➕ Yangi trek qo'shish", callback_data="adm:add_track")],
-            [InlineKeyboardButton(text="🎼 Yangi janr qo'shish", callback_data="adm:add_genre")],
-            [InlineKeyboardButton(text="🗑 Treklarni boshqarish", callback_data="adm:list_tracks")],
-            [InlineKeyboardButton(text="📢 Ommaviy xabar", callback_data="adm:broadcast")],
+            [
+                InlineKeyboardButton(text="🎧 MP3", callback_data=f"lnk_aud:{token}"),
+                InlineKeyboardButton(text="🎬 Video", callback_data=f"lnk_vid:{token}"),
+            ]
         ]
+    )
+
+
+def admin_panel_kb() -> InlineKeyboardMarkup:
+    layout = [
+        [("📊 Statistika", "adm:stats"), ("👥 Foydalanuvchilar", "adm:users:all:0")],
+        [("💎 VIP lar", "adm:users:vip:0"), ("💰 To'lovlar", "adm:pays:0")],
+        [("⚙️ VIP narxi va limitlar", "adm:config")],
+        [("➕ Trek qo'shish", "adm:add_track"), ("🎼 Janr qo'shish", "adm:add_genre")],
+        [("🗑 Treklarni boshqarish", "adm:list_tracks")],
+        [("📢 Ommaviy xabar", "adm:broadcast")],
+    ]
+    return InlineKeyboardMarkup(
+        inline_keyboard=[[InlineKeyboardButton(text=text, callback_data=cb) for text, cb in row] for row in layout]
     )
 
 
@@ -220,6 +240,10 @@ def confirm_broadcast_kb() -> InlineKeyboardMarkup:
     return InlineKeyboardMarkup(
         inline_keyboard=[
             [InlineKeyboardButton(text="🚀 Barchaga yuborish", callback_data="adm_bc:send")],
+            [
+                InlineKeyboardButton(text="💎 Faqat VIP", callback_data="adm_bc:vip"),
+                InlineKeyboardButton(text="🆓 Faqat oddiylar", callback_data="adm_bc:free"),
+            ],
             [InlineKeyboardButton(text="❌ Bekor qilish", callback_data="adm_bc:cancel")],
         ]
     )

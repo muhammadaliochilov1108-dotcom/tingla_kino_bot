@@ -20,7 +20,7 @@ import pytest
 import pytest_asyncio
 from aiogram import Bot
 from aiogram.client.session.base import BaseSession
-from aiogram.types import CallbackQuery, Chat, Message, Update, User
+from aiogram.types import CallbackQuery, Chat, Message, PreCheckoutQuery, Update, User
 
 from app.bot import utils
 from app.bot.handlers import user as user_handlers
@@ -43,7 +43,7 @@ class FakeSession(BaseSession):
         name = type(method).__name__
         if self.errors.get(name):
             raise self.errors[name].popleft()
-        if name in {"AnswerCallbackQuery", "DeleteMessage"}:
+        if name in {"AnswerCallbackQuery", "DeleteMessage", "AnswerPreCheckoutQuery", "RefundStarPayment"}:
             return True
         return Message(
             message_id=1000 + len(self.calls),
@@ -84,6 +84,13 @@ class Client:
 
     async def send(self, text=None, uid=1, **kwargs):
         return await self._feed(message=self._message(uid, text=text, **kwargs))
+
+    async def pre_checkout(self, payload, amount, uid=1):
+        query = PreCheckoutQuery(
+            id="1", from_user=User(id=uid, is_bot=False, first_name="Ali", username="ali"),
+            currency="XTR", total_amount=amount, invoice_payload=payload,
+        )
+        return (await self._feed(pre_checkout_query=query))[-1].ok
 
     async def press(self, data, uid=1, message=...):
         user = User(id=uid, is_bot=False, first_name="Ali", username="ali")

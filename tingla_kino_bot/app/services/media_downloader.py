@@ -28,7 +28,9 @@ VIDEO_FORMAT = "/".join(
     + ["best[ext=mp4][filesize_approx<45M]", "best[ext=mp4][height<=720]", "best[height<=720]", "best"]
 )
 
-_downloads = asyncio.Semaphore(2)  # bir vaqtda ko'pi bilan 2 ta yuklash
+# Bir vaqtdagi yuklashlar; VIP navbati alohida, oddiy foydalanuvchilar uni band qila olmaydi
+_free_slots = asyncio.Semaphore(2)
+_vip_slots = asyncio.Semaphore(3)
 
 
 class DownloadError(RuntimeError):
@@ -211,14 +213,16 @@ def _new_temp_dir() -> Path:
     return Path(tempfile.mkdtemp(prefix="tingla_dl_"))
 
 
-async def download_audio_from_url(url: str) -> DownloadedAudio:
+async def download_from_url(url: str, media_type: str = "audio", vip: bool = False) -> DownloadedAudio:
     try:
         validated = validate_public_url(url)
-        async with _downloads:
+        async with _vip_slots if vip else _free_slots:
             temp_dir = _new_temp_dir()
             try:
                 if await asyncio.to_thread(_has_site_extractor, validated):
-                    return await asyncio.to_thread(_ydl_download_sync, validated, "audio", temp_dir)
+                    return await asyncio.to_thread(_ydl_download_sync, validated, media_type, temp_dir)
+                if media_type == "video":
+                    raise DownloadError("Bu saytdan video yuklab bo'lmaydi, MP3 ni sinab ko'ring.")
                 return await _direct_download(validated, temp_dir)
             except BaseException:
                 shutil.rmtree(temp_dir, ignore_errors=True)
@@ -227,10 +231,12 @@ async def download_audio_from_url(url: str) -> DownloadedAudio:
         raise DownloadError(str(exc)) from exc
 
 
-async def search_and_download_youtube(query: str, media_type: str = "audio") -> DownloadedAudio:
+async def search_and_download_youtube(
+    query: str, media_type: str = "audio", vip: bool = False
+) -> DownloadedAudio:
     """YouTube'dan qo'shiq nomi bo'yicha birinchi natijani audio (MP3) yoki video (MP4) qilib yuklaydi."""
     suffix = "official video" if media_type == "video" else "audio"
-    async with _downloads:
+    async with _vip_slots if vip else _free_slots:
         temp_dir = _new_temp_dir()
         try:
             return await asyncio.to_thread(

@@ -12,7 +12,7 @@ SUPPORTED_VOICES = {
 }
 
 
-MAX_TTS_CHARS = 1500
+MAX_TTS_CHARS = 4000  # tarif bo'yicha cheklov handlerda tekshiriladi
 
 
 async def synthesize_speech(text: str, voice: str = "uz-UZ-MadinaNeural") -> Path:
