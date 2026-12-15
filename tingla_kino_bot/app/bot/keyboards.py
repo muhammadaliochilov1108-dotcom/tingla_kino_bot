@@ -35,7 +35,15 @@ def main_menu_kb(is_admin: bool = False) -> ReplyKeyboardMarkup:
     ]
     if is_admin:
         rows.append([KeyboardButton(text="🔐 Admin panel")])
-    return ReplyKeyboardMarkup(keyboard=rows, resize_keyboard=True)
+    return ReplyKeyboardMarkup(
+        keyboard=rows,
+        resize_keyboard=True,
+        input_field_placeholder="Bo'limni tanlang yoki video yuboring",
+    )
+
+
+# Asosiy menyudagi barcha tugma matnlari (holatni tozalash uchun ishlatiladi)
+MENU_BUTTONS: frozenset[str] = frozenset(b.text for row in main_menu_kb(True).keyboard for b in row)
 
 
 def cancel_kb() -> ReplyKeyboardMarkup:
@@ -88,19 +96,48 @@ def genres_inline_kb(genres: list[Genre], prefix: str = "genre") -> InlineKeyboa
     )
 
 
-def tracks_inline_kb(tracks: list[Track], back_cb: str | None = None) -> InlineKeyboardMarkup:
+def tracks_inline_kb(
+    tracks: list[Track],
+    back_cb: str | None = None,
+    extra_rows: list[list[InlineKeyboardButton]] | None = None,
+) -> InlineKeyboardMarkup:
     rows = [
         [
             InlineKeyboardButton(
-                text=f"▶️ {t.artist} — {t.title} ({fmt_duration(t.duration_sec)})",
+                text=f"▶️ {t.artist} — {t.title} ({fmt_duration(t.duration_sec)})"[:64],
                 callback_data=f"trk:{t.id}",
             )
         ]
         for t in tracks
     ]
+    if extra_rows:
+        rows.extend(extra_rows)
     if back_cb:
         rows.append([InlineKeyboardButton(text="⬅️ Orqaga", callback_data=back_cb)])
     return InlineKeyboardMarkup(inline_keyboard=rows)
+
+
+def external_tracks_kb(tokens: list[tuple[int, str]]) -> InlineKeyboardMarkup:
+    """Global katalog natijalari uchun: raqamli tugma -> to'liq MP3 yuklash."""
+    buttons = [InlineKeyboardButton(text=f"🎧 {idx}", callback_data=f"shz_aud:{token}") for idx, token in tokens]
+    rows = [buttons[i : i + 5] for i in range(0, len(buttons), 5)]
+    return InlineKeyboardMarkup(inline_keyboard=rows)
+
+
+def playlist_view_kb(tracks: list[Track], playlist_id: int) -> InlineKeyboardMarkup:
+    extra = [[InlineKeyboardButton(text="🗑 Pleylistni o'chirish", callback_data=f"pl_del:{playlist_id}")]]
+    return tracks_inline_kb(tracks, back_cb="pl_list", extra_rows=extra)
+
+
+def confirm_kb(yes_cb: str, no_cb: str) -> InlineKeyboardMarkup:
+    return InlineKeyboardMarkup(
+        inline_keyboard=[
+            [
+                InlineKeyboardButton(text="✅ Ha", callback_data=yes_cb),
+                InlineKeyboardButton(text="❌ Yo'q", callback_data=no_cb),
+            ]
+        ]
+    )
 
 
 def track_actions_kb(track_id: int, is_fav: bool = False) -> InlineKeyboardMarkup:
@@ -123,7 +160,7 @@ def playlists_inline_kb(playlists: list[Playlist], track_id_to_add: int | None =
             text = f"➕ {pl.title}"
         else:
             cb = f"pl_open:{pl.id}"
-            text = f"📂 {pl.title}"
+            text = f"📂 {pl.title}"[:64]
         rows.append([InlineKeyboardButton(text=text, callback_data=cb)])
     if track_id_to_add is None:
         rows.append([InlineKeyboardButton(text="✨ Yangi pleylist yaratish", callback_data="pl_new")])
@@ -143,7 +180,7 @@ def admin_panel_kb() -> InlineKeyboardMarkup:
 
 def admin_tracks_kb(tracks: list[Track]) -> InlineKeyboardMarkup:
     rows = [
-        [InlineKeyboardButton(text=f"🗑 {t.artist} — {t.title}", callback_data=f"adm_del_trk:{t.id}")]
+        [InlineKeyboardButton(text=f"🗑 {t.artist} — {t.title}"[:64], callback_data=f"adm_del_trk:{t.id}")]
         for t in tracks
     ]
     rows.append([InlineKeyboardButton(text="⬅️ Admin menyuga qaytish", callback_data="adm:menu")])

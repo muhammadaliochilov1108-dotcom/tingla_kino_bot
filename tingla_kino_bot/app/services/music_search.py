@@ -54,5 +54,8 @@ async def search_external_music(query: str, limit: int = 8) -> list[dict]:
             }
         )
 
+    if len(_search_cache) > 500:  # keshni cheksiz o'sishdan saqlaymiz
+        for key in [k for k, (ts, _) in _search_cache.items() if now - ts >= CACHE_TTL_SECONDS] or list(_search_cache)[:250]:
+            _search_cache.pop(key, None)
     _search_cache[cleaned] = (now, results)
     return results

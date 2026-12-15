@@ -4,6 +4,7 @@ from pathlib import Path
 
 from aiogram import Bot, F, Router
 from aiogram.exceptions import TelegramAPIError
+from aiogram.filters import Command
 from aiogram.fsm.context import FSMContext
 from aiogram.types import CallbackQuery, FSInputFile, Message
 from sqlalchemy import or_, select, update
@@ -11,8 +12,11 @@ from sqlalchemy.orm import selectinload
 
 from app.bot.keyboards import (
     cancel_kb,
+    confirm_kb,
+    external_tracks_kb,
     genres_inline_kb,
     main_menu_kb,
+    playlist_view_kb,
     playlists_inline_kb,
     recognized_track_kb,
     track_actions_kb,
@@ -20,24 +24,68 @@ from app.bot.keyboards import (
     tts_voices_kb,
 )
 from app.bot.states import DownloadStates, PlaylistStates, SearchStates, TtsStates
-from app.bot.utils import ensure_user, esc, fmt_duration, safe_answer_callback, safe_edit_or_answer
+from app.bot.utils import (
+    cb_ints,
+    ensure_user,
+    esc,
+    fmt_duration,
+    like_pattern,
+    safe_answer_callback,
+    safe_edit_or_answer,
+)
 from app.config import settings
 from app.db.database import async_session
 from app.db.models import Favorite, Genre, Playlist, PlaylistTrack, Track
-from app.services.media_downloader import download_audio_from_url, search_and_download_youtube
+from app.services.media_downloader import (
+    download_audio_from_url,
+    search_and_download_youtube,
+    validate_public_url,
+)
 from app.services.music_search import search_external_music
 from app.services.shazam_service import (
+    RecognizedTrack,
     get_recognized_track,
     recognize_song_from_media,
     store_recognized_track,
 )
-from app.services.tts_service import SUPPORTED_VOICES, synthesize_speech
+from app.services.tts_service import MAX_TTS_CHARS, SUPPORTED_VOICES, synthesize_speech
 
 logger = logging.getLogger(__name__)
 router = Router(name="user_router")
 
 MEDIA_DIR = Path(__file__).resolve().parents[2] / "media"
 MAX_TG_DOWNLOAD_BYTES = 20 * 1024 * 1024  # Telegram Bot API getFile 20 MB chegarasi
+MAX_LIST_TRACKS = 50  # bitta inline klaviaturadagi treklar soni
+
+# Og'ir amallarni (yuklash, aniqlash) bir foydalanuvchi bir vaqtda faqat bittadan bajaradi
+_busy_users: set[int] = set()
+
+
+class _UserJob:
+    """`async with _UserJob(uid) as ok:` — foydalanuvchi band bo'lsa ok=False."""
+
+    def __init__(self, user_id: int) -> None:
+        self.user_id = user_id
+        self.acquired = False
+
+    async def __aenter__(self) -> bool:
+        if self.user_id in _busy_users:
+            return False
+        _busy_users.add(self.user_id)
+        self.acquired = True
+        return True
+
+    async def __aexit__(self, *exc) -> None:
+        if self.acquired:
+            _busy_users.discard(self.user_id)
+
+
+BUSY_TEXT = "⏳ Oldingi so'rovingiz hali bajarilmoqda, biroz kuting."
+
+
+def _media_document_filter(message: Message) -> bool:
+    doc = message.document
+    return bool(doc and (doc.mime_type or "").startswith(("audio/", "video/")))
 
 
 async def _send_track_audio(target_message: Message, track: Track, user_id: int) -> None:
@@ -104,26 +152,43 @@ async def prompt_shazam(message: Message, state: FSMContext) -> None:
     )
 
 
-@router.message(F.video | F.video_note | F.voice | F.audio)
+@router.message(F.video | F.video_note | F.voice | F.audio | F.animation)
+@router.message(_media_document_filter)
 async def recognize_media_message(message: Message, state: FSMContext, bot: Bot) -> None:
     await state.clear()
     await ensure_user(message.from_user)
 
-    media = message.video or message.video_note or message.voice or message.audio
+    media = (
+        message.video
+        or message.video_note
+        or message.voice
+        or message.audio
+        or message.animation
+        or message.document
+    )
     if not media:
         return
 
     if media.file_size and media.file_size > MAX_TG_DOWNLOAD_BYTES:
         await message.answer(
-            "⚠️ Video hajmi 20 MB dan katta. Telegram cheklovi sababli 20 MB gacha bo'lgan video/audio yuboring "
+            "⚠️ Fayl hajmi 20 MB dan katta. Telegram cheklovi sababli 20 MB gacha bo'lgan video/audio yuboring "
             "yoki uning qisqa qismini kesib tashlang."
         )
         return
 
+    async with _UserJob(message.from_user.id) as ok:
+        if not ok:
+            await message.answer(BUSY_TEXT)
+            return
+        await _recognize_and_reply(message, media, bot)
+
+
+async def _recognize_and_reply(message: Message, media, bot: Bot) -> None:
     status_msg = await message.answer("🎧 Video/audiodagi musiqa tahlil qilinmoqda...")
-    ext = ".mp4" if (message.video or message.video_note) else ".ogg"
-    if message.audio and message.audio.file_name:
-        ext = Path(message.audio.file_name).suffix or ".mp3"
+    ext = ".mp4" if (message.video or message.video_note or message.animation) else ".ogg"
+    file_name = getattr(media, "file_name", None)
+    if (message.audio or message.document) and file_name:
+        ext = Path(file_name).suffix or ".mp3"
 
     try:
         with tempfile.TemporaryDirectory(prefix="tingla_in_") as tmp_dir:
@@ -161,8 +226,8 @@ async def recognize_media_message(message: Message, state: FSMContext, bot: Bot)
             except TelegramAPIError:
                 pass
         await message.answer(caption, parse_mode="HTML", reply_markup=kb)
-    except Exception as exc:
-        logger.warning("Xatolik: %s", exc)
+    except Exception:
+        logger.exception("Qo'shiqni aniqlashda xatolik")
         await status_msg.edit_text("❌ Aniqlab bo'lmadi. Birozdan keyin qayta yuboring.")
 
 
@@ -174,15 +239,24 @@ async def cb_shazam_download_audio(callback: CallbackQuery) -> None:
         await safe_answer_callback(callback, "So'rov muddati tugagan. Videoni qayta yuboring.", show_alert=True)
         return
 
-    await safe_answer_callback(callback, "YouTube'dan MP3 qidirilmoqda...")
     if not callback.message:
+        await safe_answer_callback(callback)
         return
-    status_msg = await callback.message.answer(f"⏳ <b>{esc(track.search_query)}</b> MP3 yuklanmoqda...", parse_mode="HTML")
+    async with _UserJob(callback.from_user.id) as ok:
+        if not ok:
+            await safe_answer_callback(callback, BUSY_TEXT, show_alert=True)
+            return
+        await safe_answer_callback(callback, "YouTube'dan MP3 qidirilmoqda...")
+        await _send_youtube_audio(callback.message, track)
+
+
+async def _send_youtube_audio(target: Message, track: RecognizedTrack) -> None:
+    status_msg = await target.answer(f"⏳ <b>{esc(track.search_query)}</b> MP3 yuklanmoqda...", parse_mode="HTML")
 
     downloaded = None
     try:
         downloaded = await search_and_download_youtube(track.search_query, media_type="audio")
-        await callback.message.answer_audio(
+        await target.answer_audio(
             audio=FSInputFile(
                 downloaded.file_path,
                 filename=f"{track.artist} - {track.title}{downloaded.file_path.suffix}",
@@ -195,7 +269,7 @@ async def cb_shazam_download_audio(callback: CallbackQuery) -> None:
         )
         await status_msg.delete()
     except Exception as exc:
-        logger.warning("Xatolik: %s", exc)
+        logger.warning("MP3 yuklashda xatolik: %s", exc)
         await status_msg.edit_text("❌ MP3 yuklab bo'lmadi. Keyinroq urinib ko'ring.")
     finally:
         if downloaded is not None:
@@ -210,16 +284,27 @@ async def cb_shazam_download_video(callback: CallbackQuery) -> None:
         await safe_answer_callback(callback, "So'rov muddati tugagan. Videoni qayta yuboring.", show_alert=True)
         return
 
-    await safe_answer_callback(callback, "YouTube'dan video qidirilmoqda...")
     if not callback.message:
+        await safe_answer_callback(callback)
         return
-    status_msg = await callback.message.answer(f"⏳ <b>{esc(track.search_query)}</b> YouTube videosi yuklanmoqda...", parse_mode="HTML")
+    async with _UserJob(callback.from_user.id) as ok:
+        if not ok:
+            await safe_answer_callback(callback, BUSY_TEXT, show_alert=True)
+            return
+        await safe_answer_callback(callback, "YouTube'dan video qidirilmoqda...")
+        await _send_youtube_video(callback.message, track)
+
+
+async def _send_youtube_video(target: Message, track: RecognizedTrack) -> None:
+    status_msg = await target.answer(
+        f"⏳ <b>{esc(track.search_query)}</b> YouTube videosi yuklanmoqda...", parse_mode="HTML"
+    )
 
     downloaded = None
     try:
         downloaded = await search_and_download_youtube(track.search_query, media_type="video")
         yt_line = f"\n🔗 <a href=\"{esc(downloaded.webpage_url)}\">YouTube'da ko'rish</a>" if downloaded.webpage_url else ""
-        await callback.message.answer_video(
+        await target.answer_video(
             video=FSInputFile(
                 downloaded.file_path,
                 filename=f"{track.artist} - {track.title}.mp4",
@@ -227,10 +312,11 @@ async def cb_shazam_download_video(callback: CallbackQuery) -> None:
             duration=downloaded.duration_sec or None,
             caption=f"🎬 <b>{esc(track.artist)} — {esc(track.title)}</b>{yt_line}",
             parse_mode="HTML",
+            supports_streaming=True,
         )
         await status_msg.delete()
     except Exception as exc:
-        logger.warning("Xatolik: %s", exc)
+        logger.warning("Video yuklashda xatolik: %s", exc)
         await status_msg.edit_text("❌ Video yuklab bo'lmadi (45 MB dan katta bo'lishi mumkin).")
     finally:
         if downloaded is not None:
@@ -323,7 +409,11 @@ async def cb_genres_back(callback: CallbackQuery) -> None:
 
 @router.callback_query(F.data.startswith("genre:"))
 async def cb_genre_tracks(callback: CallbackQuery) -> None:
-    genre_id = int(callback.data.split(":")[1])
+    ids = cb_ints(callback.data)
+    if not ids:
+        await safe_answer_callback(callback)
+        return
+    genre_id = ids[0]
     async with async_session() as session:
         genre = await session.get(Genre, genre_id)
         if not genre:
@@ -334,6 +424,7 @@ async def cb_genre_tracks(callback: CallbackQuery) -> None:
                 select(Track)
                 .where(Track.genre_id == genre_id, Track.is_active.is_(True))
                 .order_by(Track.plays_count.desc(), Track.id)
+                .limit(MAX_LIST_TRACKS)
             )
         ).all()
 
@@ -372,21 +463,25 @@ async def process_search(message: Message, state: FSMContext) -> None:
     user = await ensure_user(message.from_user)
     await state.clear()
 
-    pattern = f"%{query}%"
+    query = query[:100]
+    pattern = like_pattern(query)
     async with async_session() as session:
         local_tracks = (
             await session.scalars(
                 select(Track)
                 .where(
                     Track.is_active.is_(True),
-                    or_(Track.title.ilike(pattern), Track.artist.ilike(pattern)),
+                    or_(
+                        Track.title.ilike(pattern, escape="\\"),
+                        Track.artist.ilike(pattern, escape="\\"),
+                    ),
                 )
                 .order_by(Track.plays_count.desc())
                 .limit(10)
             )
         ).all()
 
-    external_tracks = await search_external_music(query, limit=5)
+    external_tracks = await search_external_music(query, limit=8)
 
     if not local_tracks and not external_tracks:
         await message.answer(
@@ -410,15 +505,26 @@ async def process_search(message: Message, state: FSMContext) -> None:
         )
 
     if external_tracks:
-        lines = ["🌍 <b>Global katalogdan (30 soniyalik namuna):</b>\n"]
+        lines = ["🌍 <b>Global katalogdan:</b>\n"]
+        tokens: list[tuple[int, str]] = []
         for idx, ext in enumerate(external_tracks, 1):
             dur = fmt_duration(ext.get("duration_sec", 30))
             audio_link = ext.get("audio_url", "")
             lines.append(
                 f"{idx}. <b>{esc(ext['artist'])}</b> — {esc(ext['title'])} ({dur})\n"
-                f"   ▶️ <a href=\"{esc(audio_link)}\">Namuna tinglash</a>"
+                f"   ▶️ <a href=\"{esc(audio_link)}\">30 soniyalik namuna</a>"
             )
-        await message.answer("\n".join(lines), parse_mode="HTML", disable_web_page_preview=True)
+            token = store_recognized_track(
+                RecognizedTrack(title=ext["title"], artist=ext["artist"], cover_url=ext.get("cover_url") or None)
+            )
+            tokens.append((idx, token))
+        lines.append("\n🎧 To'liq MP3 yuklash uchun raqamni bosing:")
+        await message.answer(
+            "\n".join(lines),
+            parse_mode="HTML",
+            disable_web_page_preview=True,
+            reply_markup=external_tracks_kb(tokens),
+        )
 
 
 # --- HAVOLADAN AUDIO YUKLASH ---
@@ -438,6 +544,20 @@ async def start_download(message: Message, state: FSMContext) -> None:
 async def process_download_url(message: Message, state: FSMContext) -> None:
     url = (message.text or "").strip()
     user = await ensure_user(message.from_user)
+    try:
+        validate_public_url(url)
+    except ValueError as exc:
+        await message.answer(f"⚠️ {esc(str(exc))}\nIltimos, to'g'ri havola yuboring:", parse_mode="HTML")
+        return
+
+    async with _UserJob(message.from_user.id) as ok:
+        if not ok:
+            await message.answer(BUSY_TEXT)
+            return
+        await _download_and_send(message, state, url, user.is_admin)
+
+
+async def _download_and_send(message: Message, state: FSMContext, url: str, is_admin: bool) -> None:
     status_msg = await message.answer("⏳ Audio yuklab olinmoqda, biroz kuting...")
 
     downloaded = None
@@ -454,14 +574,14 @@ async def process_download_url(message: Message, state: FSMContext) -> None:
             duration=downloaded.duration_sec or None,
             caption=f"🎵 <b>{esc(downloaded.title)}</b>\n👤 {esc(downloaded.artist)}",
             parse_mode="HTML",
-            reply_markup=main_menu_kb(user.is_admin),
+            reply_markup=main_menu_kb(is_admin),
         )
         await status_msg.delete()
     except Exception as exc:
         await state.clear()
-        logger.warning("Xatolik: %s", exc)
+        logger.warning("Havoladan yuklashda xatolik: %s", exc)
         await status_msg.edit_text("❌ Yuklab bo'lmadi. Havola ochiq va fayl 45 MB dan kichik ekanini tekshiring.")
-        await message.answer("Asosiy menyu:", reply_markup=main_menu_kb(user.is_admin))
+        await message.answer("Asosiy menyu:", reply_markup=main_menu_kb(is_admin))
     finally:
         if downloaded is not None:
             downloaded.cleanup()
@@ -488,7 +608,8 @@ async def cb_tts_voice(callback: CallbackQuery, state: FSMContext) -> None:
     await state.set_state(TtsStates.text)
     if callback.message:
         await callback.message.answer(
-            f"🗣 Tanlandi: <b>{esc(SUPPORTED_VOICES[voice])}</b>\n\nEndi ovozga aylantiriladigan matnni yuboring (1500 belgigacha):",
+            f"🗣 Tanlandi: <b>{esc(SUPPORTED_VOICES[voice])}</b>\n\n"
+            f"Endi ovozga aylantiriladigan matnni yuboring ({MAX_TTS_CHARS} belgigacha):",
             parse_mode="HTML",
             reply_markup=cancel_kb(),
         )
@@ -501,6 +622,14 @@ async def process_tts_text(message: Message, state: FSMContext) -> None:
     voice = data.get("voice", "uz-UZ-MadinaNeural")
     text = (message.text or "").strip()
     user = await ensure_user(message.from_user)
+    if not text:
+        await message.answer("Matn bo'sh bo'lmasligi kerak.")
+        return
+    if len(text) > MAX_TTS_CHARS:
+        await message.answer(
+            f"⚠️ Matn juda uzun ({len(text)} belgi). Iltimos, {MAX_TTS_CHARS} belgigacha qisqartirib yuboring."
+        )
+        return
 
     status_msg = await message.answer("🎙 Ovoz yozilmoqda...")
     audio_path = None
@@ -517,7 +646,7 @@ async def process_tts_text(message: Message, state: FSMContext) -> None:
     except Exception as exc:
         await state.clear()
         logger.warning("Xatolik: %s", exc)
-        await status_msg.edit_text("❌ Ovoz yaratib bo'lmadi. Matn 1500 belgidan oshmasin.")
+        await status_msg.edit_text("❌ Ovoz yaratib bo'lmadi. Birozdan keyin qayta urinib ko'ring.")
         await message.answer("Asosiy menyu:", reply_markup=main_menu_kb(user.is_admin))
     finally:
         if audio_path and audio_path.exists():
@@ -526,7 +655,11 @@ async def process_tts_text(message: Message, state: FSMContext) -> None:
 
 @router.callback_query(F.data.startswith("trk:"))
 async def cb_play_track(callback: CallbackQuery) -> None:
-    track_id = int(callback.data.split(":")[1])
+    ids = cb_ints(callback.data)
+    if not ids:
+        await safe_answer_callback(callback)
+        return
+    track_id = ids[0]
     user = await ensure_user(callback.from_user)
     async with async_session() as session:
         track = await session.get(Track, track_id)
@@ -541,9 +674,17 @@ async def cb_play_track(callback: CallbackQuery) -> None:
 
 @router.callback_query(F.data.startswith("fav_tgl:"))
 async def cb_toggle_favorite(callback: CallbackQuery) -> None:
-    track_id = int(callback.data.split(":")[1])
+    ids = cb_ints(callback.data)
+    if not ids:
+        await safe_answer_callback(callback)
+        return
+    track_id = ids[0]
     user = await ensure_user(callback.from_user)
     async with async_session() as session:
+        track = await session.get(Track, track_id)
+        if not track or not track.is_active:
+            await safe_answer_callback(callback, "Trek topilmadi.", show_alert=True)
+            return
         existing = await session.scalar(
             select(Favorite).where(Favorite.user_id == user.id, Favorite.track_id == track_id)
         )
@@ -575,10 +716,10 @@ async def show_favorites(message: Message, state: FSMContext) -> None:
                 select(Favorite)
                 .where(Favorite.user_id == user.id)
                 .options(selectinload(Favorite.track))
-                .order_by(Favorite.created_at.desc())
+                .order_by(Favorite.created_at.desc(), Favorite.id.desc())
             )
         ).all()
-    tracks = [f.track for f in favs if f.track and f.track.is_active]
+    tracks = [f.track for f in favs if f.track and f.track.is_active][:MAX_LIST_TRACKS]
     if not tracks:
         await message.answer("❤️ Sevimli treklaringiz ro'yxati hozircha bo'sh.")
         return
@@ -656,7 +797,11 @@ async def process_new_playlist(message: Message, state: FSMContext) -> None:
 
 @router.callback_query(F.data.startswith("pl_open:"))
 async def cb_open_playlist(callback: CallbackQuery) -> None:
-    pl_id = int(callback.data.split(":")[1])
+    ids = cb_ints(callback.data)
+    if not ids:
+        await safe_answer_callback(callback)
+        return
+    pl_id = ids[0]
     user = await ensure_user(callback.from_user)
     async with async_session() as session:
         pl = await session.scalar(
@@ -668,17 +813,20 @@ async def cb_open_playlist(callback: CallbackQuery) -> None:
         await safe_answer_callback(callback, "Pleylist topilmadi.", show_alert=True)
         return
 
-    tracks = [item.track for item in pl.items if item.track and item.track.is_active]
+    tracks = [item.track for item in pl.items if item.track and item.track.is_active][:MAX_LIST_TRACKS]
     text = f"📂 <b>{esc(pl.title)}</b>"
-    if not tracks:
-        text += "\n\nBu pleylist hozircha bo'sh."
-    await safe_edit_or_answer(callback, text, reply_markup=tracks_inline_kb(tracks, back_cb="pl_list"))
+    text += f" — {len(tracks)} ta trek" if tracks else "\n\nBu pleylist hozircha bo'sh."
+    await safe_edit_or_answer(callback, text, reply_markup=playlist_view_kb(tracks, pl.id))
     await safe_answer_callback(callback)
 
 
 @router.callback_query(F.data.startswith("pl_pick:"))
 async def cb_pick_playlist(callback: CallbackQuery) -> None:
-    track_id = int(callback.data.split(":")[1])
+    ids = cb_ints(callback.data)
+    if not ids:
+        await safe_answer_callback(callback)
+        return
+    track_id = ids[0]
     user = await ensure_user(callback.from_user)
     async with async_session() as session:
         playlists = (
@@ -701,33 +849,89 @@ async def cb_pick_playlist(callback: CallbackQuery) -> None:
 
 @router.callback_query(F.data.startswith("pl_add:"))
 async def cb_add_to_playlist(callback: CallbackQuery) -> None:
-    _, pl_id_str, track_id_str = callback.data.split(":")
-    pl_id, track_id = int(pl_id_str), int(track_id_str)
+    ids = cb_ints(callback.data, count=2)
+    if not ids:
+        await safe_answer_callback(callback)
+        return
+    pl_id, track_id = ids
     user = await ensure_user(callback.from_user)
     async with async_session() as session:
         pl = await session.scalar(select(Playlist).where(Playlist.id == pl_id, Playlist.user_id == user.id))
         if not pl:
             await safe_answer_callback(callback, "Pleylist topilmadi.", show_alert=True)
             return
+        track = await session.get(Track, track_id)
+        if not track or not track.is_active:
+            await safe_answer_callback(callback, "Trek topilmadi.", show_alert=True)
+            return
         exists = await session.scalar(
             select(PlaylistTrack).where(PlaylistTrack.playlist_id == pl_id, PlaylistTrack.track_id == track_id)
         )
-        if not exists:
-            session.add(PlaylistTrack(playlist_id=pl_id, track_id=track_id))
-            await session.commit()
+        if exists:
+            await safe_answer_callback(callback, f"ℹ️ Bu trek «{pl.title}» pleylistida allaqachon bor.")
+            return
+        session.add(PlaylistTrack(playlist_id=pl_id, track_id=track_id))
+        await session.commit()
 
     await safe_answer_callback(callback, f"✅ «{pl.title}» pleylistiga qo'shildi!")
 
 
+@router.callback_query(F.data.startswith("pl_del:"))
+async def cb_delete_playlist_ask(callback: CallbackQuery) -> None:
+    ids = cb_ints(callback.data)
+    if not ids:
+        await safe_answer_callback(callback)
+        return
+    await safe_edit_or_answer(
+        callback,
+        "🗑 Pleylistni o'chirishni tasdiqlaysizmi?",
+        reply_markup=confirm_kb(f"pl_delok:{ids[0]}", f"pl_open:{ids[0]}"),
+    )
+    await safe_answer_callback(callback)
+
+
+@router.callback_query(F.data.startswith("pl_delok:"))
+async def cb_delete_playlist(callback: CallbackQuery) -> None:
+    ids = cb_ints(callback.data)
+    if not ids:
+        await safe_answer_callback(callback)
+        return
+    user = await ensure_user(callback.from_user)
+    async with async_session() as session:
+        pl = await session.scalar(select(Playlist).where(Playlist.id == ids[0], Playlist.user_id == user.id))
+        if pl:
+            await session.delete(pl)
+            await session.commit()
+        playlists = (
+            await session.scalars(
+                select(Playlist).where(Playlist.user_id == user.id).order_by(Playlist.created_at.desc())
+            )
+        ).all()
+    await safe_edit_or_answer(
+        callback,
+        "✅ Pleylist o'chirildi.\n\n📂 <b>Pleylistlaringiz:</b>",
+        reply_markup=playlists_inline_kb(list(playlists)),
+    )
+    await safe_answer_callback(callback, "Pleylist o'chirildi")
+
+
+@router.message(Command("help"))
 @router.message(F.text == "ℹ️ Yordam")
 async def show_help(message: Message, state: FSMContext) -> None:
     await state.clear()
-    await ensure_user(message.from_user)
+    user = await ensure_user(message.from_user)
     await message.answer(
-        f"🎧 <b>{esc(settings.APP_NAME)}</b> — musiqiy Telegram bot\n\n"
+        f"🎧 <b>{esc(settings.APP_NAME)}</b> — musiqa va kino Telegram boti\n\n"
+        "• <b>🎬 Kino qidirish</b> — kino nomini yozing: reyting, rejissyor, treyler va qonuniy ko'rish havolasi\n"
         "• <b>🎶 Videodan topish</b> — video, dumaloq video yoki ovoz yuboring, bot qo'shiqni topib MP3 yoki YouTube videosini yuklaydi\n"
-        "• <b>🔍 Musiqa qidirish</b> — mahalliy katalog va global iTunes bazasidan qidirish\n"
+        "• <b>🔍 Musiqa qidirish</b> — mahalliy katalog va global bazadan qidirish, to'liq MP3 yuklash\n"
         "• <b>📥 Havoladan yuklash</b> — YouTube, Instagram, TikTok, SoundCloud'dan MP3 yuklash\n"
-        "• <b>🎙 Matn → Ovoz</b> — matnni o'zbek, rus va ingliz ovozlariga o'girish",
+        "• <b>🎙 Matn → Ovoz</b> — matnni o'zbek, rus va ingliz ovozlariga o'girish\n"
+        "• <b>❤️ Sevimlilar / 📂 Pleylistlar</b> — trekni tinglab, tugmalar orqali saqlang\n\n"
+        "<b>Buyruqlar:</b>\n"
+        "/start — bosh menyu\n"
+        "/lang — kino bo'limi tilini almashtirish\n"
+        "/cancel — joriy amalni bekor qilish",
         parse_mode="HTML",
+        reply_markup=main_menu_kb(user.is_admin),
     )

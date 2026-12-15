@@ -8,3 +8,4 @@ __pycache__/
 venv/
 app/media/uploads/*
 !app/media/uploads/.gitkeep
+*.db.migrated

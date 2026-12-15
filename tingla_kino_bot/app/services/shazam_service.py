@@ -16,6 +16,11 @@ from app.config import settings
 from app.services.ffmpeg import get_ffmpeg
 from app.services.shazam_fingerprint import build_shazam_signature, read_wav_mono_16k
 
+try:  # Rasmiy Shazam imzo algoritmi (Rust) — eng aniq natija beradi
+    from shazamio import Shazam
+except ImportError:  # pragma: no cover - kutubxona o'rnatilmagan bo'lsa
+    Shazam = None
+
 logger = logging.getLogger(__name__)
 
 _RECOGNIZED_CACHE: dict[str, tuple[float, "RecognizedTrack"]] = {}
@@ -76,7 +81,7 @@ def _extract_wav_16k_sync(media_path: Path, out_wav: Path, start: int = 0) -> No
         "wav",
         str(out_wav),
     ]
-    proc = subprocess.run(cmd, capture_output=True, text=True, timeout=30)
+    proc = subprocess.run(cmd, capture_output=True, timeout=60)
     if proc.returncode != 0 or not out_wav.is_file() or out_wav.stat().st_size == 0:
         raise RuntimeError("Videodan audio ajratib bo'lmadi (ffmpeg xatosi).")
 
@@ -106,35 +111,70 @@ async def _recognize_with_shazam_free(wav_path: Path) -> RecognizedTrack | None:
         resp.raise_for_status()
         data = resp.json()
 
+    return _track_from_shazam_payload(data)
+
+
+def _track_from_shazam_payload(data: dict) -> RecognizedTrack | None:
     track_data = data.get("track")
     if not track_data:
         return None
-
     title = (track_data.get("title") or "").strip()
-    artist = (track_data.get("subtitle") or "").strip()
     if not title:
         return None
-
     images = track_data.get("images") or {}
-    cover_url = images.get("coverarthq") or images.get("coverart")
     album = None
     for section in track_data.get("sections", []):
         for meta in section.get("metadata", []):
             if meta.get("title") == "Album":
                 album = meta.get("text")
                 break
-
     return RecognizedTrack(
         title=title,
-        artist=artist or "Noma'lum ijrochi",
+        artist=(track_data.get("subtitle") or "").strip() or "Noma'lum ijrochi",
         album=album,
-        cover_url=cover_url,
+        cover_url=images.get("coverarthq") or images.get("coverart"),
         shazam_url=track_data.get("url"),
     )
 
 
+async def _recognize_with_shazamio(wav_path: Path) -> RecognizedTrack | None:
+    data = await Shazam().recognize(str(wav_path))
+    return _track_from_shazam_payload(data or {})
+
+
+async def _recognize_with_audd(wav_path: Path) -> RecognizedTrack | None:
+    audio_bytes = await asyncio.to_thread(wav_path.read_bytes)
+    async with httpx.AsyncClient(timeout=20.0) as client:
+        resp = await client.post(
+            "https://api.audd.io/",
+            data={"api_token": settings.AUDD_API_TOKEN.strip(), "return": "spotify,deezer"},
+            files={"file": (wav_path.name, audio_bytes, "audio/wav")},
+        )
+        resp.raise_for_status()
+        payload = resp.json()
+    if payload.get("status") != "success":
+        raise RuntimeError(str((payload.get("error") or {}).get("error_message") or "AudD xatosi"))
+    result = payload.get("result")
+    if not result or not result.get("title"):
+        return None
+    cover = None
+    spotify = result.get("spotify") or {}
+    images = (spotify.get("album") or {}).get("images") or []
+    if images:
+        cover = images[0].get("url")
+    elif (result.get("deezer") or {}).get("album"):
+        cover = result["deezer"]["album"].get("cover_xl")
+    return RecognizedTrack(
+        title=result["title"].strip(),
+        artist=(result.get("artist") or "").strip() or "Noma'lum ijrochi",
+        album=result.get("album"),
+        cover_url=cover,
+        shazam_url=result.get("song_link"),
+    )
+
+
 async def _recognize_with_acrcloud(wav_path: Path) -> RecognizedTrack | None:
-    audio_bytes = wav_path.read_bytes()
+    audio_bytes = await asyncio.to_thread(wav_path.read_bytes)
     host = settings.ACRCLOUD_HOST.strip().removeprefix("https://").removeprefix("http://").rstrip("/")
     access_key = settings.ACRCLOUD_ACCESS_KEY.strip()
     access_secret = settings.ACRCLOUD_ACCESS_SECRET.strip()
@@ -180,23 +220,49 @@ async def _recognize_with_acrcloud(wav_path: Path) -> RecognizedTrack | None:
     )
 
 
+def _recognizers():
+    """Mavjud aniqlash xizmatlari ro'yxati (ustuvorlik tartibida)."""
+    chain = []
+    if settings.ACRCLOUD_HOST and settings.ACRCLOUD_ACCESS_KEY and settings.ACRCLOUD_ACCESS_SECRET:
+        chain.append(("acrcloud", _recognize_with_acrcloud))
+    chain.append(("shazam", _recognize_with_shazamio if Shazam is not None else _recognize_with_shazam_free))
+    if settings.AUDD_API_TOKEN.strip():
+        chain.append(("audd", _recognize_with_audd))
+    return chain
+
+
+async def _recognize_snippet(wav_path: Path) -> RecognizedTrack | None:
+    errors = []
+    for name, recognize in _recognizers():
+        try:
+            track = await recognize(wav_path)
+        except Exception as exc:  # bitta xizmat ishlamasa keyingisiga o'tamiz
+            logger.warning("%s orqali aniqlashda xatolik: %s", name, exc)
+            errors.append(exc)
+            continue
+        if track:
+            logger.info("Qo'shiq %s orqali aniqlandi: %s", name, track.search_query)
+            return track
+    if errors and len(errors) == len(_recognizers()):
+        raise RuntimeError("Barcha aniqlash xizmatlari ishlamadi") from errors[-1]
+    return None
+
+
 async def recognize_song_from_media(media_path: Path) -> RecognizedTrack | None:
     """Qo'shiqni aniqlaydi: boshidan topilmasa, 15 va 30-soniyadan ham urinadi."""
-    use_acr = settings.ACRCLOUD_HOST and settings.ACRCLOUD_ACCESS_KEY and settings.ACRCLOUD_ACCESS_SECRET
-    recognize = _recognize_with_acrcloud if use_acr else _recognize_with_shazam_free
     with tempfile.TemporaryDirectory(prefix="tingla_shz_") as tmp_dir:
         for start in (0, 15, 30):
             wav_path = Path(tmp_dir) / f"snippet_{start}.wav"
             try:
                 await asyncio.to_thread(_extract_wav_16k_sync, media_path, wav_path, start)
-                # Juda qisqa bo'lak (yozuv tugagan) bo'lsa to'xtaymiz
-                if start and wav_path.stat().st_size < 100_000:
-                    break
-                track = await recognize(wav_path)
             except Exception:
                 if start:
-                    break
+                    break  # fayl shu nuqtagacha davom etmaydi
                 raise
+            # Juda qisqa bo'lak (yozuv tugagan) bo'lsa to'xtaymiz (~3 soniyadan kam)
+            if start and wav_path.stat().st_size < 100_000:
+                break
+            track = await _recognize_snippet(wav_path)
             if track:
                 return track
     return None

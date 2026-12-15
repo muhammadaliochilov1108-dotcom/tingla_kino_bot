@@ -15,9 +15,29 @@ def esc(value: str | None) -> str:
     return html.escape(value or "")
 
 
-def fmt_duration(sec: int) -> str:
-    m, s = divmod(max(0, sec), 60)
+def fmt_duration(sec: int | None) -> str:
+    m, s = divmod(max(0, int(sec or 0)), 60)
+    if m >= 60:
+        h, m = divmod(m, 60)
+        return f"{h}:{m:02d}:{s:02d}"
     return f"{m}:{s:02d}"
+
+
+def cb_ints(data: str | None, count: int = 1) -> list[int] | None:
+    """`prefix:1:2` ko'rinishidagi callback_data'dan butun sonlarni xavfsiz ajratadi."""
+    parts = (data or "").split(":")[1:]
+    if len(parts) != count:
+        return None
+    try:
+        return [int(p) for p in parts]
+    except ValueError:
+        return None
+
+
+def like_pattern(query: str) -> str:
+    """LIKE so'rovi uchun maxsus belgilarni ekranlaydi (escape='\\')."""
+    escaped = query.replace("\\", "\\\\").replace("%", "\\%").replace("_", "\\_")
+    return f"%{escaped}%"
 
 
 async def ensure_user(tg_user) -> User:
@@ -34,7 +54,11 @@ async def ensure_user(tg_user) -> User:
             session.add(user)
             await session.commit()
             await session.refresh(user)
-        elif user.is_admin != is_admin or user.full_name != tg_user.full_name:
+        elif (
+            user.is_admin != is_admin
+            or user.full_name != tg_user.full_name
+            or user.username != tg_user.username
+        ):
             user.is_admin = is_admin
             user.full_name = tg_user.full_name
             user.username = tg_user.username

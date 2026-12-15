@@ -95,3 +95,12 @@ class PlaylistTrack(Base):
 
     playlist: Mapped["Playlist"] = relationship("Playlist", back_populates="items")
     track: Mapped["Track"] = relationship("Track", back_populates="playlist_items")
+
+
+class UserSetting(Base):
+    """Foydalanuvchi sozlamalari (masalan, kino bo'limi tili)."""
+
+    __tablename__ = "user_settings"
+
+    telegram_id: Mapped[int] = mapped_column(BigInteger, primary_key=True, autoincrement=False)
+    kino_lang: Mapped[str | None] = mapped_column(String(8), nullable=True)

@@ -1,6 +1,7 @@
 import asyncio
 import logging
 import uuid
+from datetime import datetime, timedelta, timezone
 from pathlib import Path
 
 from aiogram import Bot, F, Router
@@ -21,7 +22,8 @@ from app.bot.keyboards import (
     skip_or_cancel_kb,
 )
 from app.bot.states import AddTrackStates, BroadcastStates
-from app.bot.utils import ensure_user, esc, safe_answer_callback, safe_edit_or_answer
+from app.bot.utils import cb_ints, ensure_user, esc, safe_answer_callback, safe_edit_or_answer
+from app.config import settings
 from app.db.database import async_session
 from app.db.models import Favorite, Genre, Playlist, Track, User
 
@@ -58,10 +60,12 @@ async def cb_admin_stats(callback: CallbackQuery) -> None:
         plays_sum = await session.scalar(select(func.coalesce(func.sum(Track.plays_count), 0))) or 0
         playlists_cnt = await session.scalar(select(func.count(Playlist.id))) or 0
         favs_cnt = await session.scalar(select(func.count(Favorite.id))) or 0
+        since = datetime.now(timezone.utc) - timedelta(days=1)
+        new_users = await session.scalar(select(func.count(User.id)).where(User.created_at >= since)) or 0
 
     text = (
-        "📊 <b>Tingla Music statistikasi</b>\n\n"
-        f"👥 Foydalanuvchilar: <b>{users_cnt}</b>\n"
+        f"📊 <b>{esc(settings.APP_NAME)} statistikasi</b>\n\n"
+        f"👥 Foydalanuvchilar: <b>{users_cnt}</b> (24 soatda +{new_users})\n"
         f"🎵 Faol treklar: <b>{tracks_cnt}</b>\n"
         f"▶️ Jami tinglashlar: <b>{plays_sum}</b>\n"
         f"📂 Pleylistlar: <b>{playlists_cnt}</b>\n"
@@ -90,7 +94,11 @@ async def cb_add_track_start(callback: CallbackQuery, state: FSMContext) -> None
 
 @router.callback_query(AddTrackStates.genre, F.data.startswith("adm_genre:"))
 async def cb_add_track_genre(callback: CallbackQuery, state: FSMContext) -> None:
-    genre_id = int(callback.data.split(":")[1])
+    ids = cb_ints(callback.data)
+    if not ids:
+        await safe_answer_callback(callback)
+        return
+    genre_id = ids[0]
     await state.update_data(genre_id=genre_id)
     await state.set_state(AddTrackStates.title)
     if callback.message:
@@ -123,17 +131,29 @@ async def process_track_artist(message: Message, state: FSMContext) -> None:
     )
 
 
+MAX_TG_DOWNLOAD_BYTES = 20 * 1024 * 1024
+
+
+def _audio_document(message: Message) -> bool:
+    return bool(message.document and (message.document.mime_type or "").startswith("audio/"))
+
+
 @router.message(AddTrackStates.audio, F.audio)
+@router.message(AddTrackStates.audio, _audio_document)
 async def process_track_audio_file(message: Message, state: FSMContext, bot: Bot) -> None:
+    media = message.audio or message.document
+    if media.file_size and media.file_size > MAX_TG_DOWNLOAD_BYTES:
+        await message.answer("⚠️ Fayl 20 MB dan katta (Telegram cheklovi). Kichikroq fayl yoki havola yuboring.")
+        return
     UPLOADS_DIR.mkdir(parents=True, exist_ok=True)
-    ext = Path(message.audio.file_name or "track.mp3").suffix or ".mp3"
+    ext = Path(media.file_name or "track.mp3").suffix or ".mp3"
     filename = f"{uuid.uuid4().hex}{ext}"
     dest = UPLOADS_DIR / filename
-    await bot.download(message.audio, destination=dest)
+    await bot.download(media, destination=dest)
 
     await state.update_data(
         audio_url=f"media/uploads/{filename}",
-        duration_sec=message.audio.duration or 180,
+        duration_sec=getattr(media, "duration", None) or 180,
     )
     await state.set_state(AddTrackStates.cover)
     await message.answer(
@@ -166,6 +186,7 @@ async def process_track_cover_photo(message: Message, state: FSMContext, bot: Bo
 
 
 @router.message(AddTrackStates.cover, F.text == "⏭ O'tkazib yuborish")
+@router.message(AddTrackStates.cover, Command("skip"))
 async def process_track_cover_skip(message: Message, state: FSMContext) -> None:
     await _save_new_track(message, state, cover_url=DEFAULT_COVER)
 
@@ -211,7 +232,11 @@ async def cb_admin_list_tracks(callback: CallbackQuery) -> None:
 
 @router.callback_query(F.data.startswith("adm_del_trk:"))
 async def cb_admin_delete_track(callback: CallbackQuery) -> None:
-    track_id = int(callback.data.split(":")[1])
+    ids = cb_ints(callback.data)
+    if not ids:
+        await safe_answer_callback(callback)
+        return
+    track_id = ids[0]
     async with async_session() as session:
         await session.execute(update(Track).where(Track.id == track_id).values(is_active=False))
         await session.commit()
@@ -232,7 +257,8 @@ async def cb_broadcast_start(callback: CallbackQuery, state: FSMContext) -> None
     await state.set_state(BroadcastStates.message)
     if callback.message:
         await callback.message.answer(
-            "📢 Barcha foydalanuvchilarga yuboriladigan xabarni yozing (HTML teglar qo'llab-quvvatlanadi: &lt;b&gt;, &lt;i&gt;, &lt;a&gt;):",
+            "📢 Barcha foydalanuvchilarga yuboriladigan xabarni yuboring.\n"
+            "Matn (HTML: &lt;b&gt;, &lt;i&gt;, &lt;a&gt;), rasm, video, audio yoki hujjat bo'lishi mumkin:",
             parse_mode="HTML",
             reply_markup=cancel_kb(),
         )
@@ -258,38 +284,53 @@ async def process_broadcast_text(message: Message, state: FSMContext) -> None:
         )
         return
 
-    await state.update_data(text=text)
+    await state.update_data(text=text, copy_from=None)
     await state.set_state(BroadcastStates.confirm)
 
 
-async def _run_broadcast(bot: Bot, text: str, admin_chat_id: int) -> None:
+@router.message(BroadcastStates.message, F.photo | F.video | F.audio | F.document | F.animation | F.voice)
+async def process_broadcast_media(message: Message, state: FSMContext) -> None:
+    await message.answer(
+        "📢 Yuqoridagi xabar barcha foydalanuvchilarga nusxa sifatida yuboriladi. Tasdiqlaysizmi?",
+        reply_to_message_id=message.message_id,
+        reply_markup=confirm_broadcast_kb(),
+    )
+    await state.update_data(text=None, copy_from=[message.chat.id, message.message_id])
+    await state.set_state(BroadcastStates.confirm)
+
+
+async def _send_one(bot: Bot, uid: int, text: str | None, copy_from: list[int] | None) -> None:
+    if copy_from:
+        await bot.copy_message(uid, from_chat_id=copy_from[0], message_id=copy_from[1])
+    else:
+        await bot.send_message(uid, text, parse_mode="HTML")
+
+
+async def _run_broadcast(bot: Bot, text: str | None, copy_from: list[int] | None, admin_chat_id: int) -> None:
     async with async_session() as session:
         user_ids = (await session.scalars(select(User.telegram_id))).all()
 
     sent = 0
     failed = 0
     for uid in user_ids:
-        try:
+        for _attempt in range(3):
             try:
-                await bot.send_message(uid, text, parse_mode="HTML")
-            except TelegramRetryAfter as exc:
-                await asyncio.sleep(exc.retry_after)
-                await bot.send_message(uid, text, parse_mode="HTML")
-            sent += 1
-        except TelegramBadRequest:
-            try:
-                await bot.send_message(uid, text)
+                await _send_one(bot, uid, text, copy_from)
                 sent += 1
-            except TelegramAPIError:
+                break
+            except TelegramRetryAfter as exc:
+                await asyncio.sleep(exc.retry_after + 1)
+            except TelegramAPIError:  # bot bloklangan, chat topilmadi va h.k.
                 failed += 1
-        except TelegramAPIError:
+                break
+        else:
             failed += 1
-        await asyncio.sleep(0.05)
+        await asyncio.sleep(0.05)  # ~20 xabar/soniya — Telegram limitidan past
 
     try:
         await bot.send_message(
             admin_chat_id,
-            f"📢 Ommaviy xabar yakunlandi.\n✅ Yuborildi: {sent}\n❌ Xatolik: {failed}",
+            f"📢 Ommaviy xabar yakunlandi.\n✅ Yuborildi: {sent}\n❌ Yetkazilmadi: {failed}",
         )
     except TelegramAPIError:
         pass
@@ -298,11 +339,14 @@ async def _run_broadcast(bot: Bot, text: str, admin_chat_id: int) -> None:
 @router.callback_query(BroadcastStates.confirm, F.data == "adm_bc:send")
 async def cb_broadcast_send(callback: CallbackQuery, state: FSMContext, bot: Bot) -> None:
     data = await state.get_data()
-    text = data.get("text", "")
     await state.clear()
     user = await ensure_user(callback.from_user)
+    text, copy_from = data.get("text"), data.get("copy_from")
+    if not text and not copy_from:
+        await safe_answer_callback(callback, "Xabar topilmadi, qaytadan boshlang.", show_alert=True)
+        return
 
-    task = asyncio.create_task(_run_broadcast(bot, text, callback.from_user.id))
+    task = asyncio.create_task(_run_broadcast(bot, text, copy_from, callback.from_user.id))
     _background_tasks.add(task)
     task.add_done_callback(_background_tasks.discard)
 
@@ -315,5 +359,8 @@ async def cb_broadcast_send(callback: CallbackQuery, state: FSMContext, bot: Bot
 @router.callback_query(BroadcastStates.confirm, F.data == "adm_bc:cancel")
 async def cb_broadcast_cancel(callback: CallbackQuery, state: FSMContext) -> None:
     await state.clear()
+    user = await ensure_user(callback.from_user)
     await safe_edit_or_answer(callback, "❌ Ommaviy xabar bekor qilindi.", reply_markup=admin_panel_kb())
+    if callback.message:
+        await callback.message.answer("Asosiy menyu:", reply_markup=main_menu_kb(user.is_admin))
     await safe_answer_callback(callback)

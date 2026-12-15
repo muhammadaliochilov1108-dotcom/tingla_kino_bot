@@ -119,19 +119,6 @@ def build_shazam_signature(samples: np.ndarray) -> tuple[str, int]:
     # Header (48 bayt)
     # 0xCAFE2580, crc32, total_size, unk1, unk2, 0x94119C00 (16kHz), unk3, unk4, sample_count, 0x007C0000, 0x40000000, size_body
     total_size = 48 + len(body_bytes)
-    header_without_crc = struct.pack(
-        "<10I",
-        total_size,
-        0,
-        0,
-        (3 << 27),
-        0,
-        0,
-        int(len(samples) + SAMPLE_RATE * 0.24),
-        0x007C0000,
-        0x40000000,
-        len(body_bytes),
-    )
     # 48-baytli to'liq sarlavha
     raw_after_crc = struct.pack("<I", total_size) + struct.pack(
         "<10I",
